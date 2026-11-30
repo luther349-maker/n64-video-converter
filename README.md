@@ -137,7 +137,22 @@ a local MSYS2 install.
 | Z | Toggle the OSD (it also auto-hides after ~3 s) |
 | C-Up | Stop playback |
 
-Run with Ares, Gopher64, or a flashcart with an Expansion Pak installed.
+## Compatibility
+
+Generated ROMs are libdragon homebrew and require the Expansion Pak.
+
+**Known working emulators:**
+
+- Ares
+- Gopher64
+- Simple64
+
+Libdragon homebrew ROMs are not compatible with emulators that use dynamic
+recompilers — for example, RetroArch with the Mupen64 core. If an emulator falls
+into that category, commercial games may work while these ROMs do not.
+
+Real hardware should also work with a compatible flash cart and an Expansion
+Pak installed.
 
 ## Credits
 
