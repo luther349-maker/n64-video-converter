@@ -102,6 +102,11 @@ rm -rf \
     "$BUNDLE/msys64/usr/lib/perl5" \
     "$BUNDLE/msys64/usr/share/perl5" \
     "$BUNDLE/msys64/usr/bin/perl.exe" \
+    "$BUNDLE/msys64/usr/lib/git-core" \
+    "$BUNDLE/msys64/usr/share/git-core" \
+    "$BUNDLE/msys64/usr/share/git" 2>/dev/null || true
+find "$BUNDLE/msys64/usr/bin" -maxdepth 1 -type f -name 'git*.exe' -delete 2>/dev/null || true
+rm -rf \
     "$BUNDLE/msys64/usr/bin/pacman.exe" \
     "$BUNDLE/msys64/usr/bin/pacman-conf.exe" \
     "$BUNDLE/msys64/usr/bin/pactree.exe" \
