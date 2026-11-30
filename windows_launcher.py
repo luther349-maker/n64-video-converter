@@ -33,10 +33,17 @@ def prepend_path(name: str, paths: list[Path]) -> None:
 
 def configure_environment() -> None:
     CACHE.mkdir(parents=True, exist_ok=True)
+    config_home = CACHE / "config"
+    cache_home = CACHE / "cache"
+    config_home.mkdir(exist_ok=True)
+    cache_home.mkdir(exist_ok=True)
     prepend_path("PATH", [BIN, USR / "bin", LIBDRAGON / "bin"])
 
     os.environ["MSYSTEM"] = "UCRT64"
-    os.environ["SHELL"] = "/usr/bin/bash"
+    # Native mingw make.exe needs a Windows path here to find the bundled sh.
+    os.environ["SHELL"] = str(USR / "bin" / "bash.exe")
+    os.environ["XDG_CONFIG_HOME"] = str(config_home)
+    os.environ["XDG_CACHE_HOME"] = str(cache_home)
     os.environ["N64_INST"] = str(LIBDRAGON)
     os.environ["PYTHONUTF8"] = "1"
     os.environ["GI_TYPELIB_PATH"] = str(UCRT / "lib" / "girepository-1.0")
@@ -61,6 +68,9 @@ def configure_environment() -> None:
     schemas = UCRT / "share" / "glib-2.0" / "schemas"
     if schemas.is_dir():
         os.environ["GSETTINGS_SCHEMA_DIR"] = str(schemas)
+    fontconfig = MSYS / "etc" / "fonts"
+    if fontconfig.is_dir():
+        os.environ["FONTCONFIG_PATH"] = str(fontconfig)
     os.environ["GTK_DATA_PREFIX"] = str(UCRT)
     data_dirs = [str(UCRT / "share"), str(USR / "share")]
     if os.environ.get("XDG_DATA_DIRS"):

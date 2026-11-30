@@ -1,5 +1,8 @@
 name: Build Windows bundle
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
   push:
@@ -38,3 +41,12 @@ jobs:
           name: N64-Video-Converter-Windows-x86_64
           path: dist/windows/*.zip
           if-no-files-found: error
+
+      - name: Publish Windows bundle on version tags
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/windows/N64-Video-Converter-Windows-x86_64.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: true

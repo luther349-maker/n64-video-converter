@@ -4,13 +4,12 @@
  * launcher. Both set up the bundled MSYS2/libdragon environment before
  * starting windows_launcher.py, so no .cmd file is needed.
  */
-#define UNICODE
-#define _UNICODE
-
+/* -municode defines UNICODE/_UNICODE for us. Include windows.h first so the
+ * base types used by shellapi.h are available. */
+#include <windows.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <windows.h>
 #include <wchar.h>
 
 #define BUF (MAX_PATH * 4)
@@ -100,11 +99,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
     wchar_t python[BUF] = {0};
     wchar_t script[BUF] = {0};
     wchar_t libdragon[BUF] = {0};
+    wchar_t shell[BUF] = {0};
     wchar_t path[BUF * 2] = {0};
     swprintf(msys, BUF, L"%s\\msys64", exe);
     swprintf(python, BUF, L"%s\\ucrt64\\bin\\" PYTHON_EXE, msys);
     swprintf(script, BUF, L"%s\\app\\windows_launcher.py", exe);
     swprintf(libdragon, BUF, L"%s\\libdragon", exe);
+    swprintf(shell, BUF, L"%s\\usr\\bin\\bash.exe", msys);
     swprintf(path, BUF * 2,
              L"%s\\ucrt64\\bin;%s\\usr\\bin;%s\\bin", msys, msys, libdragon);
     const wchar_t *old_path = _wgetenv(L"PATH");
@@ -115,7 +116,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line, 
 
     SetEnvironmentVariableW(L"PATH", path);
     SetEnvironmentVariableW(L"MSYSTEM", L"UCRT64");
-    SetEnvironmentVariableW(L"SHELL", L"/usr/bin/bash");
+    SetEnvironmentVariableW(L"SHELL", shell);
     SetEnvironmentVariableW(L"N64_INST", libdragon);
     SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
 
