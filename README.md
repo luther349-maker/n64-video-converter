@@ -1,8 +1,7 @@
 # N64 Video ROM Converter
 
 A small GTK4 desktop app that turns **any video file** into a bootable Nintendo
-64 ROM using libdragon's preview APIs — the same pipeline we used for
-`bunny-n64`, but automatic.
+64 ROM using libdragon's preview APIs, automatically.
 
 ## What it does
 
@@ -36,49 +35,42 @@ The app starts at the profile you choose (default: **Auto**, i.e. High) and
 walks downward until it fits. It also re-checks the real full encode, so a bad
 sample estimate cannot produce an oversized ROM.
 
-## Run (self-contained AppImage)
+## Run
 
-The AppImage is the finished, portable app. It contains Python, GTK 4,
-PyGObject, FFmpeg, fonts, and the full libdragon preview toolchain — no separate
-installation is needed. The built AppImage is a release artifact and is not
-committed to this source repository; build it once from source:
+Download `N64-Video-Converter-x86_64.AppImage` from the
+[latest release](https://github.com/luther349-maker/n64-video-converter/releases/latest),
+then run it:
 
 ```sh
-./build_appimage.sh
-chmod +x dist/N64-Video-Converter-x86_64.AppImage
-./dist/N64-Video-Converter-x86_64.AppImage
+chmod +x N64-Video-Converter-x86_64.AppImage
+./N64-Video-Converter-x86_64.AppImage
 ```
+
+The AppImage is fully self-contained: Python, GTK 4, FFmpeg, fonts and the
+libdragon toolchain are already inside it.
 
 If your system blocks FUSE, use:
 
 ```sh
-APPIMAGE_EXTRACT_AND_RUN=1 ./dist/N64-Video-Converter-x86_64.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ./N64-Video-Converter-x86_64.AppImage
 ```
 
 Pick a video (or drag it onto the window), adjust the settings, and click
 **Convert to ROM**. Use the log to see exactly which profile was chosen and why.
 
-To rebuild the AppImage after changing `n64_video_app.py`:
-
-```sh
-./build_appimage.sh
-```
-
 ### Headless / scripted use
 
-The same engine is available without GTK, inside the AppImage:
+The same engine is available without GTK:
 
 ```sh
-./dist/N64-Video-Converter-x86_64.AppImage --cli \
+./N64-Video-Converter-x86_64.AppImage --cli \
   --source ~/Videos/movie.mp4 \
   --output ~/Videos/movie.z64 \
   --title "My Movie"
 ```
 
-For development from the source tree, `./launch.sh --cli ...` still works too.
-
 Useful flags: `--quality Balanced`, `--audio 'Mono (smallest)'`, `--seek 10`,
-`--decode-ahead 8`, `--threads 8`, `--n64-inst /path/to/libdragon`.
+`--decode-ahead 8`, `--threads 8`.
 
 ## Speed
 
@@ -91,19 +83,11 @@ Useful flags: `--quality Balanced`, `--audio 'Mono (smallest)'`, `--seek 10`,
 
 ## Requirements
 
-### Running the AppImage
 - x86_64 Linux with a working display server (X11 or Wayland).
 - FUSE for direct AppImage mounting, or set `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 Everything else is bundled. The only host assumptions are the Linux kernel and
 glibc ABI, as with virtually all AppImages.
-
-### Rebuilding / running from source
-- Python 3.14 with PyGObject (`gi`) and GTK 4.
-- `ffmpeg` / `ffprobe` in `PATH`.
-- libdragon preview toolchain at `~/.local/opt/libdragon` (override with
-  `LIBDRAGON_SRC`, `N64_INST`, or `--n64-inst`).
-- `appimagetool` (downloaded automatically by `build_appimage.sh`).
 
 ## Generated ROM controls
 
