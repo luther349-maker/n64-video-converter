@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
-"""Turn any video into a bootable Nintendo 64 ROM (H.264 video + ULC audio).
+"""Convert a video into a bootable 64 MB Nintendo 64 ROM.
 
-The GUI automatically tries progressively smaller encode profiles until the
-result fits a 64 MB ROM. Profile measurements run in parallel, and the full
-encode can be given an explicit thread count. A headless --cli mode uses the
-exact same engine, which is handy for testing and scripting.
+The app encodes H.264 video and ULC audio with libdragon's preview tools, then
+builds a small player around fmv_play(). Audio is the master clock, so picture
+and sound stay synced. Several quality levels are measured in parallel and the
+best one that fits a 64 MB ROM is used.
+
+A --cli mode runs the same conversion engine without opening the GUI.
 """
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -30,12 +31,17 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gio", "2.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
-DEFAULT_N64_INST = os.environ.get("N64_INST", "/home/goereaver/.local/opt/libdragon")
+# ---------------------------------------------------------------------------
+# Constants and data types
+# ---------------------------------------------------------------------------
+
+DEFAULT_N64_INST = os.environ.get("N64_INST", str(Path.home() / ".local/opt/libdragon"))
 MIB = 1024 * 1024
-ROM_LIMIT_MB = 64  # the only supported target
+ROM_LIMIT_MB = 64
 ROM_LIMIT = ROM_LIMIT_MB * MIB
-ROM_OVERHEAD = int(1.5 * MIB)  # ELF + DFS headers + padding, with headroom
+ROM_OVERHEAD = int(1.5 * MIB)  # ELF, DFS headers, padding, and a safety margin
 SAMPLE_SECONDS = 20.0
+
 AUTO_QUALITY = "Auto (fit ROM size)"
 AUTO_AUDIO = "From profile"
 AUDIO_MONO = "Mono (smallest)"
@@ -44,25 +50,25 @@ AUDIO_STEREO = "Stereo (best)"
 
 @dataclass(frozen=True)
 class Profile:
+    """One H.264 + ULC encode setting."""
+
     name: str
     width: int
     fps: int
     quality: int
     channels: int
-    ulc_kbps: int
+    audio_kbps: int
     ffmpeg_opts: tuple[str, ...] = ()
-    note: str = ""
 
 
-# Ordered from best-looking to smallest. The app walks down this list until
-# the measured encode fits the ROM budget.
+# Best-looking first. The engine walks down this list until a conversion fits.
 PROFILES = (
-    Profile("High", 320, 24, 85, 2, 96, note="Best picture, short clips only"),
-    Profile("Quality", 320, 24, 75, 2, 64, note="Same as the Big Buck Bunny ROM"),
-    Profile("Balanced", 320, 24, 70, 2, 48, note="Good picture, less audio"),
-    Profile("Compact", 288, 20, 60, 1, 32, note="Mono audio, fewer frames"),
-    Profile("Small", 256, 16, 45, 1, 24, note="Noticeably smaller"),
-    Profile("Tiny", 192, 12, 30, 1, 20, note="Low resolution and frame rate"),
+    Profile("High", 320, 24, 85, 2, 96),
+    Profile("Quality", 320, 24, 75, 2, 64),
+    Profile("Balanced", 320, 24, 70, 2, 48),
+    Profile("Compact", 288, 20, 60, 1, 32),
+    Profile("Small", 256, 16, 45, 1, 24),
+    Profile("Tiny", 192, 12, 30, 1, 20),
     Profile(
         "Emergency",
         160,
@@ -71,7 +77,6 @@ PROFILES = (
         1,
         16,
         ("-crf", "42", "-maxrate", "64k", "-bufsize", "32k"),
-        "Last resort: very rough picture",
     ),
 )
 
@@ -83,14 +88,13 @@ class ConvertConfig:
     title: str
     seek_seconds: float
     decode_ahead: int
-    threads: int  # 0 = let FFmpeg/x264 choose
+    threads: int  # 0 lets FFmpeg/x264 choose
     quality: str
     audio_mode: str
 
 
 @dataclass
 class VideoInfo:
-    path: str
     duration: float
     width: int
     height: int
@@ -99,7 +103,7 @@ class VideoInfo:
 
 
 class Cancelled(Exception):
-    """Raised when the user presses Cancel."""
+    """Raised when the user cancels a conversion."""
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +112,7 @@ class Cancelled(Exception):
 
 
 def fmt_duration(seconds: float) -> str:
+    """Format seconds as 12.3s, 4:05, or 1:02:03."""
     if seconds < 60:
         return f"{seconds:.1f}s"
     total = int(round(seconds))
@@ -126,21 +131,24 @@ def safe_title(text: str) -> str:
 
 
 def parse_rate(value: str | None) -> float:
+    """Convert an ffprobe fraction such as '24000/1001' to FPS."""
     if not value:
         return 0.0
     try:
-        num, den = value.split("/", 1)
-        den_f = float(den)
-        return float(num) / den_f if den_f else 0.0
+        numerator, denominator = value.split("/", 1)
+        denominator_value = float(denominator)
+        return float(numerator) / denominator_value if denominator_value else 0.0
     except (ValueError, ZeroDivisionError):
         return 0.0
 
 
 def probe_video(path: str | Path) -> VideoInfo:
+    """Read duration, frame rate, size, and audio presence with ffprobe."""
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
-        raise RuntimeError("ffprobe was not found in PATH (install ffmpeg)")
-    cmd = [
+        raise RuntimeError("ffprobe was not found. Install FFmpeg to use this app.")
+
+    command = [
         ffprobe,
         "-v",
         "error",
@@ -150,14 +158,19 @@ def probe_video(path: str | Path) -> VideoInfo:
         "json",
         str(path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    data = json.loads(proc.stdout)
-    streams = data.get("streams", [])
-    videos = [s for s in streams if s.get("codec_type") == "video"]
-    if not videos:
-        raise RuntimeError("The selected file has no video stream")
-    video = videos[0]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise RuntimeError(f"ffprobe could not read that video: {detail}") from exc
 
+    data = json.loads(result.stdout)
+    streams = data.get("streams", [])
+    videos = [stream for stream in streams if stream.get("codec_type") == "video"]
+    if not videos:
+        raise RuntimeError("The selected file has no video stream.")
+
+    video = videos[0]
     duration = float(data.get("format", {}).get("duration") or video.get("duration") or 0)
     if duration <= 0:
         frames = float(video.get("nb_frames") or 0)
@@ -165,25 +178,29 @@ def probe_video(path: str | Path) -> VideoInfo:
         if frames > 0 and rate > 0:
             duration = frames / rate
     if duration <= 0:
-        raise RuntimeError("Could not determine the video duration")
+        raise RuntimeError("Could not determine the video duration.")
 
-    fps = parse_rate(video.get("avg_frame_rate")) or parse_rate(video.get("r_frame_rate")) or 24.0
+    fps = (
+        parse_rate(video.get("avg_frame_rate"))
+        or parse_rate(video.get("r_frame_rate"))
+        or 24.0
+    )
     return VideoInfo(
-        path=str(path),
         duration=duration,
         width=int(video.get("width") or 0),
         height=int(video.get("height") or 0),
         fps=fps,
-        has_audio=any(s.get("codec_type") == "audio" for s in streams),
+        has_audio=any(stream.get("codec_type") == "audio" for stream in streams),
     )
 
 
 def make_analysis_clip(source: str | Path, output: str | Path, has_audio: bool) -> None:
-    """Re-encode a short, seekable sample so profile estimates are comparable."""
+    """Create a short, seekable sample so quality estimates are comparable."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        raise RuntimeError("ffmpeg was not found in PATH (install ffmpeg)")
-    cmd = [
+        raise RuntimeError("ffmpeg was not found. Install FFmpeg to use this app.")
+
+    command = [
         ffmpeg,
         "-hide_banner",
         "-loglevel",
@@ -195,10 +212,6 @@ def make_analysis_clip(source: str | Path, output: str | Path, has_audio: bool) 
         str(SAMPLE_SECONDS),
         "-map",
         "0:v:0",
-    ]
-    if has_audio:
-        cmd += ["-map", "0:a:0"]
-    cmd += [
         "-c:v",
         "libx264",
         "-preset",
@@ -211,23 +224,29 @@ def make_analysis_clip(source: str | Path, output: str | Path, has_audio: bool) 
         "+faststart",
     ]
     if has_audio:
-        cmd += ["-c:a", "aac", "-b:a", "64k", "-ac", "2"]
-    cmd.append(str(output))
-    subprocess.run(cmd, check=True, capture_output=True, text=True)
+        command += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "64k", "-ac", "2"]
+    command.append(str(output))
+
+    try:
+        subprocess.run(command, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise RuntimeError(f"Could not prepare the analysis clip: {detail}") from exc
 
 
 def asset_size(directory: str | Path, stem: str) -> int:
+    """Total size of the H.264, WAV64, and seek files for one encode."""
     total = 0
-    for ext in (".h264", ".wav64", ".seek"):
-        path = Path(directory) / f"{stem}{ext}"
+    for extension in (".h264", ".wav64", ".seek"):
+        path = Path(directory) / f"{stem}{extension}"
         if path.is_file():
             total += path.stat().st_size
     return total
 
 
-def videoconv_command(
+def build_videoconv_command(
     input_path: str | Path,
-    outdir: str | Path,
+    output_dir: str | Path,
     profile: Profile,
     seek_seconds: float,
     has_audio: bool,
@@ -237,15 +256,17 @@ def videoconv_command(
     show_progress: bool,
     threads: int = 0,
 ) -> list[str]:
+    """Build the videoconv64 command for one quality level."""
     tool = Path(n64_inst) / "bin" / "videoconv64"
     if not tool.is_file():
-        raise RuntimeError(f"videoconv64 not found at {tool} (check N64_INST)")
-    cmd = [str(tool), "-o", str(outdir)]
+        raise RuntimeError(f"videoconv64 was not found at {tool}. Check the libdragon install.")
+
+    command = [str(tool), "-o", str(output_dir)]
     if not show_progress:
-        cmd.append("--no-progress")
+        command.append("--no-progress")
     if quick:
-        cmd.append("--quick")
-    cmd += [
+        command.append("--quick")
+    command += [
         "--codec",
         "h264",
         "--width",
@@ -259,19 +280,24 @@ def videoconv_command(
         "--audio-parms",
         f"44100,{profile.channels}",
         "--audio-compress",
-        f"ulc,mode=abr,bitrate={profile.ulc_kbps}",
+        f"ulc,mode=abr,bitrate={profile.audio_kbps}",
     ]
-    extra_opts = list(profile.ffmpeg_opts)
-    if threads > 0:
-        extra_opts += ["-threads", str(threads)]
-    if extra_opts:
-        # videoconv64 tokenizes this single argument itself.
-        cmd += ["--ffmpeg-opts", " ".join(extra_opts)]
-    if not has_audio:
-        cmd.append("--no-audio")
-    cmd.append(str(input_path))
-    return cmd
 
+    extra_options = list(profile.ffmpeg_opts)
+    if threads > 0:
+        extra_options += ["-threads", str(threads)]
+    if extra_options:
+        # videoconv64 tokenizes this single argument itself.
+        command += ["--ffmpeg-opts", " ".join(extra_options)]
+    if not has_audio:
+        command.append("--no-audio")
+    command.append(str(input_path))
+    return command
+
+
+# ---------------------------------------------------------------------------
+# Generated ROM sources
+# ---------------------------------------------------------------------------
 
 MAIN_C_TEMPLATE = r"""#include <libdragon.h>
 
@@ -281,7 +307,7 @@ MAIN_C_TEMPLATE = r"""#include <libdragon.h>
 
 #define MOVIE_FILE   "rom:/movie.h264"
 #define AUDIO_HZ     44100
-#define AUDIO_CH     0        // stereo ULC uses this channel and AUDIO_CH+1
+#define AUDIO_CH     0        /* stereo ULC uses this channel and AUDIO_CH + 1 */
 #define FONT_ID      10
 #define VOLUME_STEP  0.1f
 #define OSD_HOLD_SEC 3.0f
@@ -294,86 +320,86 @@ typedef struct {
     float fps;
 } player_t;
 
-static int osd_hold_frames(player_t *st)
+static int osd_hold_frames(player_t *state)
 {
-    return (int)(OSD_HOLD_SEC * (st->fps > 0.0f ? st->fps : 24.0f));
+    return (int)(OSD_HOLD_SEC * (state->fps > 0.0f ? state->fps : 24.0f));
 }
 
-static void draw_hud(player_t *st, int frame_idx, float time_sec)
+static void draw_osd(player_t *state, int frame_idx, float time_sec)
 {
-    if (st->osd_timeout <= 0) return;
+    if (state->osd_timeout <= 0) return;
 
-    int w = display_get_width();
-    int h = display_get_height();
+    int width = display_get_width();
+    int height = display_get_height();
 
     rdpq_set_mode_fill(RGBA32(0, 0, 0, 255));
-    rdpq_fill_rectangle(8, h - 92, 316, h - 8);
-    rdpq_text_printf(NULL, FONT_ID, 16, h - 84, "START pause   A/B step frame");
-    rdpq_text_printf(NULL, FONT_ID, 16, h - 68, "D-pad L/R: 10s   U/D: 60s");
-    rdpq_text_printf(NULL, FONT_ID, 16, h - 52, "L/R volume %3d%%   Z toggle OSD",
-        (int)(st->volume * 100));
-    rdpq_text_printf(NULL, FONT_ID, 16, h - 36, "C-Up stop   %02d:%02d   frame %d",
+    rdpq_fill_rectangle(8, height - 92, 316, height - 8);
+    rdpq_text_printf(NULL, FONT_ID, 16, height - 84, "START pause   A/B step frame");
+    rdpq_text_printf(NULL, FONT_ID, 16, height - 68, "D-pad L/R: 10s   U/D: 60s");
+    rdpq_text_printf(NULL, FONT_ID, 16, height - 52, "L/R volume %3d%%   Z toggle OSD",
+        (int)(state->volume * 100));
+    rdpq_text_printf(NULL, FONT_ID, 16, height - 36, "C-Up stop   %02d:%02d   frame %d",
         (int)(time_sec / 60), (int)time_sec % 60, frame_idx);
 
-    if (st->paused) {
-        rdpq_fill_rectangle(w - 78, 8, w - 8, 32);
-        rdpq_text_printf(NULL, FONT_ID, w - 70, 12, "PAUSED");
+    if (state->paused) {
+        rdpq_fill_rectangle(width - 78, 8, width - 8, 32);
+        rdpq_text_printf(NULL, FONT_ID, width - 70, 12, "PAUSED");
     }
 }
 
-static void set_volume(player_t *st)
+static void set_volume(player_t *state)
 {
-    mixer_ch_set_vol(AUDIO_CH,     st->volume, st->volume);
-    mixer_ch_set_vol(AUDIO_CH + 1, st->volume, st->volume);
+    mixer_ch_set_vol(AUDIO_CH,     state->volume, state->volume);
+    mixer_ch_set_vol(AUDIO_CH + 1, state->volume, state->volume);
 }
 
-static void osd_callback(void *ctx, int frame_idx, float time_sec, fmv_control_t *ctrl)
+static void osd_callback(void *context, int frame_idx, float time_sec, fmv_control_t *control)
 {
-    player_t *st = ctx;
+    player_t *state = context;
 
-    if (st->fps <= 0.0f && ctrl->video)
-        st->fps = video_get_info(ctrl->video).framerate;
+    if (state->fps <= 0.0f && control->video)
+        state->fps = video_get_info(control->video).framerate;
 
-    if (st->osd_timeout > 0)
-        st->osd_timeout--;
+    if (state->osd_timeout > 0)
+        state->osd_timeout--;
 
     joypad_poll();
     joypad_buttons_t btn = joypad_get_buttons_pressed(JOYPAD_PORT_1);
 
     if (btn.raw) {
         if (btn.z)
-            st->osd_timeout = (st->osd_timeout > 0) ? 0 : osd_hold_frames(st);
+            state->osd_timeout = (state->osd_timeout > 0) ? 0 : osd_hold_frames(state);
         else
-            st->osd_timeout = osd_hold_frames(st);
+            state->osd_timeout = osd_hold_frames(state);
     }
 
     if (btn.l || btn.r) {
-        st->volume += btn.r ? VOLUME_STEP : -VOLUME_STEP;
-        if (st->volume < 0.0f) st->volume = 0.0f;
-        if (st->volume > 1.0f) st->volume = 1.0f;
-        set_volume(st);
+        state->volume += btn.r ? VOLUME_STEP : -VOLUME_STEP;
+        if (state->volume < 0.0f) state->volume = 0.0f;
+        if (state->volume > 1.0f) state->volume = 1.0f;
+        set_volume(state);
     }
 
     if (btn.start) {
-        if (st->paused) {
-            if (ctrl->audio) {
-                mixer_ch_play(AUDIO_CH, &ctrl->audio->wave);
-                wav64_seek(ctrl->audio, AUDIO_CH, st->paused_at);
-                set_volume(st);
+        if (state->paused) {
+            if (control->audio) {
+                mixer_ch_play(AUDIO_CH, &control->audio->wave);
+                wav64_seek(control->audio, AUDIO_CH, state->paused_at);
+                set_volume(state);
             }
-            st->paused = false;
-            ctrl->pause(ctrl, false);
+            state->paused = false;
+            control->pause(control, false);
         } else {
-            st->paused_at = time_sec;
-            if (ctrl->audio)
+            state->paused_at = time_sec;
+            if (control->audio)
                 mixer_ch_stop(AUDIO_CH);
-            st->paused = true;
-            ctrl->pause(ctrl, true);
+            state->paused = true;
+            control->pause(control, true);
         }
     }
 
     if (btn.c_up)
-        ctrl->stop(ctrl);
+        control->stop(control);
 
     float seek_delta = 0.0f;
     if (btn.d_left)  seek_delta -= 10.0f;
@@ -381,19 +407,19 @@ static void osd_callback(void *ctx, int frame_idx, float time_sec, fmv_control_t
     if (btn.d_down)  seek_delta -= 60.0f;
     if (btn.d_up)    seek_delta += 60.0f;
     if (seek_delta != 0.0f) {
-        float t = ctrl->seek_time(ctrl, time_sec + seek_delta, false);
-        if (t >= 0.0f && st->paused)
-            st->paused_at = t;
+        float target = control->seek_time(control, time_sec + seek_delta, false);
+        if (target >= 0.0f && state->paused)
+            state->paused_at = target;
     }
 
-    if (st->paused && (btn.a || btn.b)) {
+    if (state->paused && (btn.a || btn.b)) {
         int target = frame_idx + (btn.a ? 1 : -1);
-        int actual = ctrl->seek_frame(ctrl, target, true);
-        if (actual >= 0 && st->fps > 0.0f)
-            st->paused_at = (float)actual / st->fps;
+        int actual = control->seek_frame(control, target, true);
+        if (actual >= 0 && state->fps > 0.0f)
+            state->paused_at = (float)actual / state->fps;
     }
 
-    draw_hud(st, frame_idx, time_sec);
+    draw_osd(state, frame_idx, time_sec);
 }
 
 int main(void)
@@ -404,14 +430,12 @@ int main(void)
     };
 
     joypad_init();
-    debug_init_emulog();
-    debug_init_usblog();
 
     dfs_init(DFS_DEFAULT_LOCATION);
     rdpq_init();
     yuv_init();
 
-    wav64_init_compression(2);  // ULC
+    wav64_init_compression(2);  /* ULC */
     audio_init(AUDIO_HZ, 8);
     mixer_init(8);
     set_volume(&player);
@@ -421,12 +445,9 @@ int main(void)
 
     video_register_codec(&h264_codec);
 
-    FILE *f = fopen(MOVIE_FILE, "rb");
-    assertf(f, "Cannot open %s\n", MOVIE_FILE);
-    fclose(f);
-
-    debugf("Playing %s: H.264 + ULC, sync=audio clock, decode-ahead=%d\n",
-        MOVIE_FILE, DECODE_AHEAD_PICS);
+    FILE *movie = fopen(MOVIE_FILE, "rb");
+    assertf(movie, "Cannot open %s\n", MOVIE_FILE);
+    fclose(movie);
 
     fmv_play(MOVIE_FILE, &(fmv_parms_t){
         .audio_mixer_channel = AUDIO_CH,
@@ -441,7 +462,7 @@ int main(void)
 """
 
 
-MAKEFILE_TEMPLATE = """# Generated by N64 Video Converter. Do not edit by hand.
+MAKEFILE_TEMPLATE = """# Generated by N64 Video Converter.
 N64_INST ?= @N64_INST@
 export N64_INST
 
@@ -478,30 +499,34 @@ clean:
 
 
 # ---------------------------------------------------------------------------
-# Conversion engine (shared by GUI and CLI)
+# Conversion engine
 # ---------------------------------------------------------------------------
 
 
 class Engine:
+    """Runs the conversion pipeline and reports friendly progress."""
+
     def __init__(self, n64_inst: str, hooks: dict):
         self.n64_inst = str(n64_inst)
         self.hooks = hooks
         self.env = os.environ.copy()
         self.env["N64_INST"] = self.n64_inst
-        self.processes: set[subprocess.Popen] = set()
+        self.running: set[subprocess.Popen] = set()
         self.process_lock = threading.Lock()
         self.output_lock = threading.Lock()
+        self.progress_lock = threading.Lock()
+        self.last_percent: dict[str, int] = {}
 
-    def _log(self, text: str) -> None:
+    def _message(self, text: str) -> None:
         with self.output_lock:
-            self.hooks.get("log", lambda _t: None)(text)
+            self.hooks.get("message", lambda _text: None)(text)
 
     def _status(self, text: str) -> None:
         with self.output_lock:
-            self.hooks.get("status", lambda _t: None)(text)
+            self.hooks.get("status", lambda _text: None)(text)
 
     def _progress(self, fraction: float) -> None:
-        self.hooks.get("progress", lambda _f: None)(max(0.0, min(1.0, fraction)))
+        self.hooks.get("progress", lambda _value: None)(max(0.0, min(1.0, fraction)))
 
     def _pulse(self) -> None:
         hook = self.hooks.get("pulse")
@@ -512,48 +537,64 @@ class Engine:
         hook = self.hooks.get("cancelled")
         return bool(hook() if hook else False)
 
-    def cancel_all(self) -> None:
-        """Kill every child process immediately (used by Cancel / window close)."""
-        with self.process_lock:
-            processes = list(self.processes)
-        for proc in processes:
-            if proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
-
     def _error(self, title: str, message: str) -> None:
         hook = self.hooks.get("error")
         if hook:
             hook(title, message)
         else:
-            self._log(f"{title}: {message}\n")
+            self._message(f"{title}: {message}\n")
 
-    def _handle_line(self, line: str, show_progress: bool, label: str) -> None:
+    @staticmethod
+    def _terminate(process: subprocess.Popen) -> None:
+        if process.poll() is not None:
+            return
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def cancel_all(self) -> None:
+        """Stop every child process when the user presses Cancel."""
+        with self.process_lock:
+            processes = list(self.running)
+        for process in processes:
+            self._terminate(process)
+
+    def _handle_output(
+        self,
+        line: str,
+        *,
+        show_progress: bool,
+        label: str,
+        captured: list[str],
+    ) -> None:
+        """Report new encoder percentages; keep other output for errors only."""
         match = re.search(r"(\d+(?:\.\d+)?)%", line) if show_progress else None
         if match and ("[" in line or "ETA" in line):
-            try:
-                self._progress(float(match.group(1)) / 100.0)
-            except ValueError:
-                pass
-            self._status(f"{label}: {line}")
-        else:
-            self._log(line + "\n")
+            percent = int(round(float(match.group(1))))
+            with self.progress_lock:
+                if 1 <= percent > self.last_percent.get(label, 0):
+                    self.last_percent[label] = percent
+                    self._status(f"{label}: {percent}%")
+                    self._progress(percent / 100.0)
+                    return
+
+        captured.append(line)
 
     def run_cmd(
         self,
-        cmd: list[str | Path],
+        command: list[str | Path],
         *,
         cwd: str | Path,
         label: str,
         show_progress: bool = False,
     ) -> None:
+        """Run a child process, tracking progress and supporting cancellation."""
         if self._cancelled():
             raise Cancelled()
-        self._log("$ " + " ".join(shlex.quote(str(c)) for c in cmd) + "\n")
-        proc = subprocess.Popen(
-            [str(c) for c in cmd],
+
+        process = subprocess.Popen(
+            [str(part) for part in command],
             cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -563,72 +604,84 @@ class Engine:
             start_new_session=True,
         )
         with self.process_lock:
-            self.processes.add(proc)
-        buffer = ""
+            self.running.add(process)
+
+        captured: list[str] = []
+        partial = ""
         try:
+            assert process.stdout is not None
             while True:
-                char = proc.stdout.read(1)  # type: ignore[union-attr]
+                char = process.stdout.read(1)
                 if not char:
                     break
                 if char in "\r\n":
-                    line = buffer.strip()
-                    buffer = ""
-                    if line:
-                        self._handle_line(line, show_progress, label)
+                    if partial.strip():
+                        self._handle_output(
+                            partial.strip(),
+                            show_progress=show_progress,
+                            label=label,
+                            captured=captured,
+                        )
+                    partial = ""
                 else:
-                    buffer += char
+                    partial += char
                 if self._cancelled():
                     raise Cancelled()
-            if buffer.strip():
-                self._handle_line(buffer.strip(), show_progress, label)
-            rc = proc.wait()
+            if partial.strip():
+                self._handle_output(
+                    partial.strip(),
+                    show_progress=show_progress,
+                    label=label,
+                    captured=captured,
+                )
+            return_code = process.wait()
         except BaseException:
-            if proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
-            proc.wait()
+            self._terminate(process)
+            process.wait()
             raise
         finally:
             with self.process_lock:
-                self.processes.discard(proc)
-        if rc != 0:
-            raise RuntimeError(f"{label} failed with exit code {rc}")
+                self.running.discard(process)
+
+        if return_code != 0:
+            detail = "\n".join(captured[-10:])
+            raise RuntimeError(f"{label} failed" + (f":\n{detail}" if detail else ""))
 
     def candidate_profiles(self, cfg: ConvertConfig) -> tuple[list[Profile], int]:
-        profiles = [replace(p) for p in PROFILES]
+        """Apply the audio override and return profiles with a starting index."""
+        profiles = [replace(profile) for profile in PROFILES]
         if cfg.audio_mode == AUDIO_MONO:
             profiles = [
-                replace(p, channels=1, ulc_kbps=min(p.ulc_kbps, 32)) for p in profiles
+                replace(profile, channels=1, audio_kbps=min(profile.audio_kbps, 32))
+                for profile in profiles
             ]
         elif cfg.audio_mode == AUDIO_STEREO:
             profiles = [
-                replace(p, channels=2, ulc_kbps=max(p.ulc_kbps, 48)) for p in profiles
+                replace(profile, channels=2, audio_kbps=max(profile.audio_kbps, 48))
+                for profile in profiles
             ]
 
         if cfg.quality == AUTO_QUALITY:
-            start = 0
-        else:
-            start = next((i for i, p in enumerate(profiles) if p.name == cfg.quality), 0)
+            return profiles, 0
+        start = next(
+            (index for index, profile in enumerate(profiles) if profile.name == cfg.quality),
+            0,
+        )
         return profiles, start
 
-    def write_project(
-        self,
-        work: Path,
-        filesystem: Path,
-        cfg: ConvertConfig,
-        has_audio: bool,
-    ) -> None:
+    def write_project(self, work: Path, cfg: ConvertConfig, has_audio: bool) -> None:
+        """Write the generated player source and Makefile."""
         (work / "main.c").write_text(
             MAIN_C_TEMPLATE.replace("@DECODE@", str(cfg.decode_ahead)),
             encoding="utf-8",
         )
+
         extensions = [".h264"]
         if has_audio:
             extensions.append(".wav64")
         extensions.append(".seek")
-        dfs_files = " ".join(f"filesystem/movie{ext}" for ext in extensions)
+        dfs_files = " ".join(f"filesystem/movie{extension}" for extension in extensions)
+
         makefile = (
             MAKEFILE_TEMPLATE.replace("@N64_INST@", self.n64_inst)
             .replace("@TITLE@", safe_title(cfg.title))
@@ -637,57 +690,55 @@ class Engine:
         )
         (work / "Makefile").write_text(makefile, encoding="utf-8")
 
-    def too_long(self, info: VideoInfo, budget: int, smallest_bps: float) -> None:
-        max_seconds = budget / smallest_bps if smallest_bps > 0 else 0.0
-        estimate = smallest_bps * info.duration
+    def too_long(self, info: VideoInfo, budget: int, smallest_rate: float) -> None:
+        """Explain that the video cannot fit even at minimum quality."""
+        max_seconds = budget / smallest_rate if smallest_rate > 0 else 0.0
+        estimate = smallest_rate * info.duration
         message = (
             f"This video is too long for a {ROM_LIMIT_MB} MB N64 ROM.\n\n"
             f"Duration: {fmt_duration(info.duration)}\n"
-            f"Best-case estimate: {estimate / MIB:.1f} MiB of game data\n"
-            f"Available: {budget / MIB:.1f} MiB\n\n"
-            f"Even at the smallest settings, a {ROM_LIMIT_MB} MB ROM holds about "
+            f"Smallest estimate: {estimate / MIB:.1f} MiB of game data\n"
+            f"Space available: {budget / MIB:.1f} MiB\n\n"
+            f"At minimum settings, a {ROM_LIMIT_MB} MB ROM holds about "
             f"{fmt_duration(max_seconds)}. Trim the video and try again."
         )
-        self._log(message + "\n")
+        self._message(message + "\n")
         self._error("Video is too long", message)
         self._status("Video too long for a 64 MB ROM")
 
     def convert(self, cfg: ConvertConfig) -> bool:
-        work = Path(tempfile.mkdtemp(prefix="n64conv-", dir="/tmp/opencode"))
+        work = Path(tempfile.mkdtemp(prefix="n64conv-"))
         try:
             Path(cfg.output).parent.mkdir(parents=True, exist_ok=True)
             profiles, start = self.candidate_profiles(cfg)
-            limit = ROM_LIMIT
-            budget = limit - ROM_OVERHEAD
+            budget = ROM_LIMIT - ROM_OVERHEAD
 
-            self._status("Reading video metadata...")
+            self._status("Reading video details...")
             info = probe_video(cfg.source)
-            self._log(
-                f"Source: {fmt_duration(info.duration)} | {info.width}x{info.height} | "
-                f"{info.fps:.3f} fps | {'audio' if info.has_audio else 'no audio'}\n"
+            self._message(
+                f"Source: {fmt_duration(info.duration)}, {info.width}x{info.height}, "
+                f"{info.fps:.2f} fps, {'audio' if info.has_audio else 'no audio'}\n"
             )
-            self._log(f"ROM budget: 64 MB (assets <= {budget / MIB:.1f} MiB)\n")
+            self._message(f"Space for game data: {budget / MIB:.1f} MiB\n")
 
-            self._status("Making a 20-second analysis clip...")
+            self._status("Preparing a short analysis clip...")
             sample = work / "sample.mp4"
             make_analysis_clip(cfg.source, sample, info.has_audio)
-            sample_info = probe_video(sample)
-            sample_duration = sample_info.duration
-            self._log(f"Analysis clip: {sample_duration:.2f} s\n")
+            sample_duration = probe_video(sample).duration
 
             candidates = list(range(start, len(profiles)))
             workers = min(len(candidates), max(1, min(4, os.cpu_count() or 4)))
             self._status(
-                f"Estimating {len(candidates)} profiles "
-                f"({workers} parallel workers, {cfg.threads or 'auto'} encode threads)..."
+                f"Checking {len(candidates)} quality levels "
+                f"({workers} at once, {cfg.threads or 'auto'} encode threads)..."
             )
             measured: dict[int, tuple[float, int]] = {}
 
-            def measure(idx: int) -> tuple[int, float, int]:
-                profile = profiles[idx]
-                estimate_dir = work / f"estimate-{idx}"
+            def measure(index: int) -> tuple[int, float, int]:
+                profile = profiles[index]
+                estimate_dir = work / f"estimate-{index}"
                 estimate_dir.mkdir(exist_ok=True)
-                cmd = videoconv_command(
+                command = build_videoconv_command(
                     sample,
                     estimate_dir,
                     profile,
@@ -698,101 +749,103 @@ class Engine:
                     show_progress=False,
                     threads=cfg.threads,
                 )
-                self.run_cmd(cmd, cwd=work, label=f"estimate {profile.name}")
+                self.run_cmd(command, cwd=work, label=f"estimate {profile.name}")
                 sample_bytes = asset_size(estimate_dir, "sample")
-                return idx, sample_bytes / sample_duration, sample_bytes
+                return index, sample_bytes / sample_duration, sample_bytes
 
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(measure, idx): idx for idx in candidates}
+                futures = {pool.submit(measure, index): index for index in candidates}
                 for future in as_completed(futures):
                     if self._cancelled():
                         self.cancel_all()
                         raise Cancelled()
-                    idx = futures[future]
+
+                    index = futures[future]
                     try:
-                        measured_idx, bps, sample_bytes = future.result()
+                        measured_index, rate, sample_bytes = future.result()
                     except Cancelled:
                         raise
-                    except Exception as exc:  # keep trying smaller profiles
-                        self._log(f"  {profiles[idx].name}: estimate skipped ({exc})\n")
-                        continue
-                    measured[measured_idx] = (bps, sample_bytes)
-                    estimated_assets = bps * info.duration
-                    self._log(
-                        f"  {profiles[idx].name:<10} {sample_bytes / 1024:8.0f} KiB / "
-                        f"{sample_duration:.1f}s -> {estimated_assets / MIB:6.2f} MiB assets\n"
+                    except Exception:
+                        continue  # Try a smaller quality level instead.
+
+                    measured[measured_index] = (rate, sample_bytes)
+                    estimated_size = rate * info.duration
+                    self._message(
+                        f"  {profiles[index].name:<10} about {estimated_size / MIB:.2f} MiB\n"
                     )
                     self._pulse()
 
-            chosen: int | None = next(
+            chosen = next(
                 (
-                    idx
-                    for idx in candidates
-                    if idx in measured and measured[idx][0] * info.duration <= budget
+                    index
+                    for index in candidates
+                    if index in measured and measured[index][0] * info.duration <= budget
                 ),
                 None,
             )
             if chosen is None:
                 if not measured:
-                    raise RuntimeError("No encoding profile could be measured")
-                smallest_bps = min(bps for bps, _bytes in measured.values())
-                self.too_long(info, budget, smallest_bps)
+                    raise RuntimeError("No quality level could be measured.")
+                self.too_long(info, budget, min(rate for rate, _size in measured.values()))
                 return False
 
             profile = profiles[chosen]
-            self._log(
-                f"Selected profile: {profile.name} "
-                f"(estimated {measured[chosen][0] * info.duration / MIB:.2f} MiB)\n"
-            )
+            estimated_size = measured[chosen][0] * info.duration / MIB
+            self._message(f"Using {profile.name} (about {estimated_size:.2f} MiB)\n")
 
-            # Full encode, with another fallback in case the sample underestimated.
             filesystem = work / "filesystem"
             movie_link = work / "movie.mp4"
             if not movie_link.exists():
                 os.symlink(str(Path(cfg.source).resolve()), movie_link)
 
-            idx = chosen
+            index = chosen
             while True:
                 if self._cancelled():
                     raise Cancelled()
-                profile = profiles[idx]
+
+                profile = profiles[index]
                 self._progress(0.0)
-                self._status(f"Encoding: {profile.name}...")
+                self._status(f"Encoding with {profile.name}...")
                 shutil.rmtree(filesystem, ignore_errors=True)
                 filesystem.mkdir(parents=True, exist_ok=True)
+
+                command = build_videoconv_command(
+                    movie_link,
+                    filesystem,
+                    profile,
+                    cfg.seek_seconds,
+                    info.has_audio,
+                    self.n64_inst,
+                    quick=False,
+                    show_progress=True,
+                    threads=cfg.threads,
+                )
                 try:
-                    cmd = videoconv_command(
-                        movie_link,
-                        filesystem,
-                        profile,
-                        cfg.seek_seconds,
-                        info.has_audio,
-                        self.n64_inst,
-                        quick=False,
+                    self.run_cmd(
+                        command,
+                        cwd=work,
+                        label=f"encode {profile.name}",
                         show_progress=True,
-                        threads=cfg.threads,
                     )
-                    self.run_cmd(cmd, cwd=work, label=f"encode {profile.name}", show_progress=True)
                 except Cancelled:
                     raise
-                except Exception as exc:
-                    self._log(f"Encode with {profile.name} failed: {exc}\n")
-                    if idx == len(profiles) - 1:
+                except Exception:
+                    if index == len(profiles) - 1:
                         raise
-                    idx += 1
+                    index += 1
                     continue
 
-                assets = asset_size(filesystem, "movie")
-                self._log(f"Full encode ({profile.name}): {assets / MIB:.2f} MiB\n")
-                if assets <= budget:
+                encoded_size = asset_size(filesystem, "movie")
+                self._message(f"Encoded with {profile.name}: {encoded_size / MIB:.2f} MiB\n")
+                if encoded_size <= budget:
                     break
-                if idx == len(profiles) - 1:
-                    self.too_long(info, budget, assets / info.duration)
+                if index == len(profiles) - 1:
+                    self.too_long(info, budget, encoded_size / info.duration)
                     return False
-                self._log(f"Too large; stepping down to {profiles[idx + 1].name}...\n")
-                idx += 1
+                self._message(f"Too large; trying {profiles[index + 1].name} instead.\n")
+                index += 1
 
-            self.write_project(work, filesystem, cfg, info.has_audio)
+            self.write_project(work, cfg, info.has_audio)
             self._status("Building ROM...")
             self._progress(0.92)
             jobs = min(8, os.cpu_count() or 2)
@@ -800,7 +853,7 @@ class Engine:
 
             rom = work / "movie.z64"
             rom_size = rom.stat().st_size
-            if rom_size > limit:
+            if rom_size > ROM_LIMIT:
                 self.too_long(info, budget, rom_size / info.duration)
                 return False
 
@@ -809,23 +862,18 @@ class Engine:
             os.replace(partial, cfg.output)
 
             self._progress(1.0)
-            self._status(f"Done - {Path(cfg.output).name}, {rom_size / MIB:.2f} MiB, {profile.name}")
-            self._log(f"SUCCESS: {cfg.output} ({rom_size / MIB:.2f} MiB, profile={profile.name})\n")
+            output_name = Path(cfg.output).name
+            self._status(f"Done - {output_name}, {rom_size / MIB:.2f} MiB, {profile.name}")
+            self._message(f"Saved {output_name} ({rom_size / MIB:.2f} MiB, {profile.name})\n")
             return True
 
         except Cancelled:
             self._status("Cancelled")
-            self._log("Cancelled by user.\n")
-            return False
-        except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or "").strip()
-            self._status("Conversion failed")
-            self._log(detail + "\n" if detail else "")
-            self._error("Conversion failed", detail or str(exc))
+            self._message("Conversion cancelled.\n")
             return False
         except Exception as exc:
             self._status("Conversion failed")
-            self._log(f"ERROR: {exc}\n")
+            self._message(f"Conversion failed: {exc}\n")
             self._error("Conversion failed", str(exc))
             return False
         finally:
@@ -846,7 +894,7 @@ class ConverterWindow(Gtk.ApplicationWindow):
         self.engine: Engine | None = None
         self.cancel_event = threading.Event()
         self.output_user_edited = False
-        self.output_setting = False
+        self.updating_output = False
 
         self.set_title("N64 Video ROM Converter")
         self.set_default_size(900, 780)
@@ -857,7 +905,7 @@ class ConverterWindow(Gtk.ApplicationWindow):
         target.connect("drop", self.on_drop)
         self.add_controller(target)
 
-    # -- UI construction ---------------------------------------------------
+    # -- Interface construction --------------------------------------------
 
     def build_ui(self) -> None:
         header = Gtk.HeaderBar()
@@ -874,50 +922,51 @@ class ConverterWindow(Gtk.ApplicationWindow):
         root.set_margin_end(16)
         self.set_child(root)
 
-        # Source -----------------------------------------------------------
-        source_frame = Gtk.Frame(label="1. Source video")
-        source_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        source_box.set_margin_top(10)
-        source_box.set_margin_bottom(10)
-        source_box.set_margin_start(12)
-        source_box.set_margin_end(12)
-        source_frame.set_child(source_box)
+        root.append(self.build_source_section())
+        root.append(self.build_settings_section())
+        root.append(self.build_convert_section())
 
-        source_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        self.choose_button = Gtk.Button(label="Choose video...")
-        self.choose_button.connect("clicked", self.on_choose_source)
-        self.source_label = Gtk.Label(label="No video selected. You can also drag a file here.")
+    def build_source_section(self) -> Gtk.Frame:
+        frame = Gtk.Frame(label="1. Source video")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.set_box_margins(box)
+
+        choose_button = Gtk.Button(label="Choose video...")
+        choose_button.connect("clicked", self.on_choose_source)
+
+        self.source_label = Gtk.Label(
+            label="No video selected. You can also drag a file here."
+        )
         self.source_label.set_halign(Gtk.Align.START)
         self.source_label.set_hexpand(True)
         self.source_label.set_wrap(True)
-        source_row.append(self.choose_button)
-        source_row.append(self.source_label)
-        source_box.append(source_row)
-        root.append(source_frame)
 
-        # Settings ---------------------------------------------------------
-        settings_frame = Gtk.Frame(label="2. ROM settings")
-        settings_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        settings_box.set_margin_top(10)
-        settings_box.set_margin_bottom(10)
-        settings_box.set_margin_start(12)
-        settings_box.set_margin_end(12)
-        settings_frame.set_child(settings_box)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.append(choose_button)
+        row.append(self.source_label)
+        box.append(row)
+        frame.set_child(box)
+        return frame
+
+    def build_settings_section(self) -> Gtk.Frame:
+        frame = Gtk.Frame(label="2. ROM settings")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.set_box_margins(box)
 
         grid = Gtk.Grid()
         grid.set_column_spacing(12)
         grid.set_row_spacing(8)
-        settings_box.append(grid)
+        box.append(grid)
 
         self.output_entry = Gtk.Entry()
         self.output_entry.set_hexpand(True)
         self.output_entry.set_text(str(Path.home() / "movie.z64"))
         self.output_entry.connect("changed", self.on_output_changed)
-        output_button = Gtk.Button(label="Browse...")
-        output_button.connect("clicked", self.on_choose_output)
+        browse_button = Gtk.Button(label="Browse...")
+        browse_button.connect("clicked", self.on_choose_output)
         output_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         output_row.append(self.output_entry)
-        output_row.append(output_button)
+        output_row.append(browse_button)
         self.add_setting_row(grid, 0, "ROM output:", output_row)
 
         self.title_entry = Gtk.Entry()
@@ -926,21 +975,23 @@ class ConverterWindow(Gtk.ApplicationWindow):
         self.title_entry.set_max_length(20)
         self.add_setting_row(grid, 1, "ROM title:", self.title_entry)
 
-        self.quality_combo = self.make_dropdown(
-            [AUTO_QUALITY] + [profile.name for profile in PROFILES], 0
+        self.quality_dropdown = self.make_dropdown(
+            [AUTO_QUALITY] + [profile.name for profile in PROFILES]
         )
-        quality_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        quality_box.append(self.quality_combo)
-        hint = Gtk.Label(label="Start here; smaller profiles are tried as needed")
-        hint.add_css_class("dim-label")
-        quality_box.append(hint)
-        self.add_setting_row(grid, 2, "Starting quality:", quality_box)
+        quality_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        quality_row.append(self.quality_dropdown)
+        quality_hint = Gtk.Label(label="Smaller levels are tried as needed")
+        quality_hint.add_css_class("dim-label")
+        quality_row.append(quality_hint)
+        self.add_setting_row(grid, 2, "Starting quality:", quality_row)
 
-        self.audio_combo = self.make_dropdown([AUTO_AUDIO, AUDIO_MONO, AUDIO_STEREO], 0)
-        self.add_setting_row(grid, 3, "Audio:", self.audio_combo)
+        self.audio_dropdown = self.make_dropdown(
+            [AUTO_AUDIO, AUDIO_MONO, AUDIO_STEREO]
+        )
+        self.add_setting_row(grid, 3, "Audio:", self.audio_dropdown)
 
-        seek_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.seek_spin = self.make_spin(1, 30, 1, 5)
+        seek_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         seek_row.append(self.seek_spin)
         seek_hint = Gtk.Label(label="seconds between seek points")
         seek_hint.add_css_class("dim-label")
@@ -950,74 +1001,85 @@ class ConverterWindow(Gtk.ApplicationWindow):
         self.decode_spin = self.make_spin(4, 16, 1, 12)
         self.add_setting_row(grid, 5, "Decode-ahead frames:", self.decode_spin)
 
-        threads_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.threads_spin = self.make_spin(0, 16, 1, 0)
+        threads_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         threads_row.append(self.threads_spin)
-        threads_hint = Gtk.Label(label="0 = let FFmpeg/x264 choose")
+        threads_hint = Gtk.Label(label="0 = automatic")
         threads_hint.add_css_class("dim-label")
         threads_row.append(threads_hint)
         self.add_setting_row(grid, 6, "Encode threads:", threads_row)
 
         controls = Gtk.Label(
             label=(
-                "Generated ROM controls: START pause/resume, A/B frame step, "
-                "D-pad seek, L/R volume, Z OSD, C-Up stop"
+                "ROM controls: START pause, A/B frame step, D-pad seek, "
+                "L/R volume, Z OSD, C-Up stop"
             )
         )
         controls.set_halign(Gtk.Align.START)
         controls.set_wrap(True)
         controls.add_css_class("dim-label")
-        settings_box.append(controls)
-        root.append(settings_frame)
+        box.append(controls)
 
-        # Progress ---------------------------------------------------------
-        progress_frame = Gtk.Frame(label="3. Convert")
-        progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        progress_box.set_margin_top(10)
-        progress_box.set_margin_bottom(10)
-        progress_box.set_margin_start(12)
-        progress_box.set_margin_end(12)
-        progress_frame.set_child(progress_box)
+        frame.set_child(box)
+        return frame
+
+    def build_convert_section(self) -> Gtk.Frame:
+        frame = Gtk.Frame(label="3. Convert")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.set_box_margins(box)
 
         self.status_label = Gtk.Label(label="Ready")
         self.status_label.set_halign(Gtk.Align.START)
         self.status_label.set_hexpand(True)
         self.status_label.set_wrap(True)
-        progress_box.append(self.status_label)
+        box.append(self.status_label)
 
         self.progress = Gtk.ProgressBar()
         self.progress.set_show_text(True)
         self.progress.set_pulse_step(0.05)
-        progress_box.append(self.progress)
+        box.append(self.progress)
 
-        log_frame = Gtk.Frame(label="Log")
-        self.log_view = Gtk.TextView()
-        self.log_view.set_editable(False)
-        self.log_view.set_monospace(True)
-        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD)
-        self.log_view.set_size_request(-1, 180)
-        log_scroll = Gtk.ScrolledWindow()
-        log_scroll.set_child(self.log_view)
-        log_frame.set_child(log_scroll)
-        progress_box.append(log_frame)
+        activity_frame = Gtk.Frame(label="Activity")
+        self.activity_view = Gtk.TextView()
+        self.activity_view.set_editable(False)
+        self.activity_view.set_monospace(True)
+        self.activity_view.set_wrap_mode(Gtk.WrapMode.WORD)
+        self.activity_view.set_size_request(-1, 180)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_child(self.activity_view)
+        activity_frame.set_child(scroll)
+        box.append(activity_frame)
 
-        button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        button_box.set_halign(Gtk.Align.END)
         self.cancel_button = Gtk.Button(label="Cancel")
         self.cancel_button.add_css_class("destructive-action")
         self.cancel_button.set_sensitive(False)
         self.cancel_button.connect("clicked", self.on_cancel)
+
         self.convert_button = Gtk.Button(label="Convert to ROM")
         self.convert_button.add_css_class("suggested-action")
         self.convert_button.set_sensitive(False)
         self.convert_button.connect("clicked", self.on_convert)
-        button_box.append(self.cancel_button)
-        button_box.append(self.convert_button)
-        progress_box.append(button_box)
-        root.append(progress_frame)
+
+        button_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        button_row.set_halign(Gtk.Align.END)
+        button_row.append(self.cancel_button)
+        button_row.append(self.convert_button)
+        box.append(button_row)
+
+        frame.set_child(box)
+        return frame
 
     @staticmethod
-    def add_setting_row(grid: Gtk.Grid, row: int, label_text: str, widget: Gtk.Widget) -> None:
+    def set_box_margins(box: Gtk.Box) -> None:
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+
+    @staticmethod
+    def add_setting_row(
+        grid: Gtk.Grid, row: int, label_text: str, widget: Gtk.Widget
+    ) -> None:
         label = Gtk.Label(label=label_text)
         label.set_halign(Gtk.Align.START)
         label.set_valign(Gtk.Align.CENTER)
@@ -1026,10 +1088,8 @@ class ConverterWindow(Gtk.ApplicationWindow):
         grid.attach(widget, 1, row, 1, 1)
 
     @staticmethod
-    def make_dropdown(items: list[str], selected: int = 0) -> Gtk.DropDown:
-        dropdown = Gtk.DropDown.new(Gtk.StringList.new(items), None)
-        dropdown.set_selected(selected)
-        return dropdown
+    def make_dropdown(items: list[str]) -> Gtk.DropDown:
+        return Gtk.DropDown.new(Gtk.StringList.new(items), None)
 
     @staticmethod
     def make_spin(minimum: float, maximum: float, step: float, value: float) -> Gtk.SpinButton:
@@ -1044,29 +1104,31 @@ class ConverterWindow(Gtk.ApplicationWindow):
     def on_choose_source(self, _button: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="Choose a video file", modal=True)
         dialog.set_accept_label("_Open")
+
         video_filter = Gtk.FileFilter()
         video_filter.set_name("Video files")
-        for ext in ("mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "flv", "wmv"):
-            video_filter.add_pattern(f"*.{ext}")
+        for extension in ("mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "flv", "wmv"):
+            video_filter.add_pattern(f"*.{extension}")
         video_filter.add_mime_type("video/*")
-        any_filter = Gtk.FileFilter()
-        any_filter.set_name("All files")
-        any_filter.add_pattern("*")
+
+        all_filter = Gtk.FileFilter()
+        all_filter.set_name("All files")
+        all_filter.add_pattern("*")
+
         filters = Gio.ListStore.new(Gtk.FileFilter)
         filters.append(video_filter)
-        filters.append(any_filter)
+        filters.append(all_filter)
         dialog.set_filters(filters)
         dialog.set_default_filter(video_filter)
         dialog.open(self, None, self.on_source_chosen)
 
     def on_source_chosen(self, dialog: Gtk.FileDialog, result) -> None:
         try:
-            file = dialog.open_finish(result)
-            path = file.get_path()
+            path = dialog.open_finish(result).get_path()
             if path:
                 self.set_source(path)
         except Exception:
-            pass
+            pass  # The dialog was cancelled.
 
     def on_drop(self, _target: Gtk.DropTarget, value, _x: float, _y: float) -> bool:
         if isinstance(value, Gio.File):
@@ -1093,13 +1155,14 @@ class ConverterWindow(Gtk.ApplicationWindow):
 
         source_path = Path(path)
         if not self.output_user_edited:
-            self.output_setting = True
+            self.updating_output = True
             self.output_entry.set_text(str(source_path.with_suffix(".z64")))
-            self.output_setting = False
-        self.title_entry.set_text(safe_title(source_path.stem.replace("_", " ").replace("-", " ")))
+            self.updating_output = False
+        suggested_title = source_path.stem.replace("_", " ").replace("-", " ")
+        self.title_entry.set_text(safe_title(suggested_title))
 
     def on_output_changed(self, _entry: Gtk.Entry) -> None:
-        if not self.output_setting:
+        if not self.updating_output:
             self.output_user_edited = True
 
     def on_choose_output(self, _button: Gtk.Button) -> None:
@@ -1108,10 +1171,10 @@ class ConverterWindow(Gtk.ApplicationWindow):
         current = self.output_entry.get_text().strip()
         if current:
             dialog.set_initial_file(Gio.File.new_for_path(os.path.abspath(current)))
+
         rom_filter = Gtk.FileFilter()
         rom_filter.set_name("N64 ROM")
         rom_filter.add_pattern("*.z64")
-        rom_filter.add_pattern("*.v64")
         filters = Gio.ListStore.new(Gtk.FileFilter)
         filters.append(rom_filter)
         dialog.set_filters(filters)
@@ -1120,20 +1183,19 @@ class ConverterWindow(Gtk.ApplicationWindow):
 
     def on_output_chosen(self, dialog: Gtk.FileDialog, result) -> None:
         try:
-            file = dialog.save_finish(result)
-            path = file.get_path()
+            path = dialog.save_finish(result).get_path()
             if path:
-                self.output_setting = True
+                self.updating_output = True
                 self.output_entry.set_text(path)
-                self.output_setting = False
+                self.updating_output = False
                 self.output_user_edited = True
         except Exception:
-            pass
+            pass  # The dialog was cancelled.
 
     # -- Conversion --------------------------------------------------------
 
     @staticmethod
-    def combo_text(dropdown: Gtk.DropDown) -> str:
+    def selected_text(dropdown: Gtk.DropDown) -> str:
         item = dropdown.get_selected_item()
         return item.get_string() if item else ""
 
@@ -1156,8 +1218,8 @@ class ConverterWindow(Gtk.ApplicationWindow):
             seek_seconds=float(self.seek_spin.get_value()),
             decode_ahead=int(self.decode_spin.get_value()),
             threads=int(self.threads_spin.get_value()),
-            quality=self.combo_text(self.quality_combo) or AUTO_QUALITY,
-            audio_mode=self.combo_text(self.audio_combo) or AUTO_AUDIO,
+            quality=self.selected_text(self.quality_dropdown) or AUTO_QUALITY,
+            audio_mode=self.selected_text(self.audio_dropdown) or AUTO_AUDIO,
         )
         if Path(output).exists():
             self.ask_overwrite(output, lambda: self.start_conversion(cfg))
@@ -1175,28 +1237,31 @@ class ConverterWindow(Gtk.ApplicationWindow):
         dialog.set_secondary_text("The existing ROM will be replaced.")
         dialog.set_default_response(Gtk.ResponseType.YES)
 
-        def response(dialog: Gtk.MessageDialog, answer: int) -> None:
+        def on_response(_dialog: Gtk.MessageDialog, answer: int) -> None:
             dialog.destroy()
             if answer == Gtk.ResponseType.YES:
                 action()
 
-        dialog.connect("response", response)
+        dialog.connect("response", on_response)
         dialog.present()
 
     def start_conversion(self, cfg: ConvertConfig) -> None:
         self.cancel_event = threading.Event()
-        self.clear_log()
-        self.append_log(f"Output: {cfg.output}\n")
+        self.clear_activity()
+        self.append_activity(f"Output: {cfg.output}\n")
         self.set_busy(True)
+
         self.engine = Engine(
             self.n64_inst,
             {
-                "log": lambda text: self.ui(self.append_log, text),
-                "status": lambda text: self.ui(self.set_status, text),
-                "progress": lambda value: self.ui(self.progress.set_fraction, value),
-                "pulse": lambda: self.ui(self.progress.pulse),
+                "message": lambda text: self.on_ui_thread(self.append_activity, text),
+                "status": lambda text: self.on_ui_thread(self.set_status, text),
+                "progress": lambda value: self.on_ui_thread(self.progress.set_fraction, value),
+                "pulse": lambda: self.on_ui_thread(self.progress.pulse),
                 "cancelled": self.cancel_event.is_set,
-                "error": lambda title, message: self.ui(self.show_error, title, message),
+                "error": lambda title, message: self.on_ui_thread(
+                    self.show_error, title, message
+                ),
             },
         )
 
@@ -1204,7 +1269,7 @@ class ConverterWindow(Gtk.ApplicationWindow):
             try:
                 self.engine.convert(cfg)  # type: ignore[union-attr]
             finally:
-                self.ui(self.set_busy, False)
+                self.on_ui_thread(self.set_busy, False)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1215,9 +1280,10 @@ class ConverterWindow(Gtk.ApplicationWindow):
         self.cancel_button.set_sensitive(False)
         self.status_label.set_label("Cancelling...")
 
-    # -- UI helpers --------------------------------------------------------
+    # -- Interface helpers -------------------------------------------------
 
-    def ui(self, function, *args, **kwargs) -> None:
+    def on_ui_thread(self, function, *args, **kwargs) -> None:
+        """Run a callback on GTK's main thread, unless the window is closed."""
         if self.destroyed:
             return
 
@@ -1237,16 +1303,16 @@ class ConverterWindow(Gtk.ApplicationWindow):
         if busy:
             self.progress.set_fraction(0.0)
 
-    def clear_log(self) -> None:
-        self.log_view.get_buffer().set_text("")
+    def clear_activity(self) -> None:
+        self.activity_view.get_buffer().set_text("")
 
-    def append_log(self, text: str) -> None:
-        buffer = self.log_view.get_buffer()
+    def append_activity(self, text: str) -> None:
+        buffer = self.activity_view.get_buffer()
         buffer.insert(buffer.get_end_iter(), text)
-        lines = buffer.get_line_count()
-        if lines > 1200:
-            buffer.delete(buffer.get_start_iter(), buffer.get_iter_at_line(lines - 1200))
-        self.log_view.scroll_to_iter(buffer.get_end_iter(), 0.0, False, 0.0, 0.0)
+        line_count = buffer.get_line_count()
+        if line_count > 1200:
+            buffer.delete(buffer.get_start_iter(), buffer.get_iter_at_line(line_count - 1200))
+        self.activity_view.scroll_to_iter(buffer.get_end_iter(), 0.0, False, 0.0, 0.0)
 
     def show_error(self, title: str, message: str) -> None:
         if self.destroyed:
@@ -1259,7 +1325,7 @@ class ConverterWindow(Gtk.ApplicationWindow):
             text=title,
         )
         dialog.set_secondary_text(message)
-        dialog.connect("response", lambda dialog, _response: dialog.destroy())
+        dialog.connect("response", lambda *_: dialog.destroy())
         dialog.present()
 
     def on_close_request(self, _window: Gtk.ApplicationWindow) -> bool:
@@ -1295,7 +1361,7 @@ def main() -> int:
     parser.add_argument("--source", help="Input video (for --cli)")
     parser.add_argument("--output", help="Output .z64 ROM (for --cli)")
     parser.add_argument("--title", default="N64 Movie", help="ROM title (for --cli)")
-    parser.add_argument("--quality", default=AUTO_QUALITY, help="Starting profile name or Auto")
+    parser.add_argument("--quality", default=AUTO_QUALITY, help="Starting quality name or Auto")
     parser.add_argument("--audio", default=AUTO_AUDIO, help="From profile / Mono / Stereo")
     parser.add_argument("--seek", type=float, default=5.0, help="Seconds between seek points")
     parser.add_argument("--decode-ahead", type=int, default=12, help="Decoded frames to buffer")
@@ -1306,14 +1372,14 @@ def main() -> int:
     if args.cli:
         if not args.source or not args.output:
             parser.error("--cli requires --source and --output")
-        event = threading.Event()
+
         hooks = {
-            "log": lambda text: sys.stdout.write(text),
-            "status": lambda text: print(f"[status] {text}", flush=True),
+            "message": lambda text: (sys.stdout.write(text), sys.stdout.flush()),
+            "status": lambda text: print(text, flush=True),
             "progress": lambda _value: None,
             "pulse": lambda: None,
-            "cancelled": event.is_set,
-            "error": lambda title, message: print(f"[{title}] {message}", file=sys.stderr),
+            "cancelled": threading.Event().is_set,
+            "error": lambda _title, message: print(message, file=sys.stderr),
         }
         cfg = ConvertConfig(
             source=args.source,
