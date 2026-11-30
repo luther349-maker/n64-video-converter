@@ -111,11 +111,41 @@ cp -a "$PYDIR" "$APPDIR/usr/lib/"
 cp -L "$PYDYN" "$APPDIR/usr/lib/$(basename "$PYDYN")" 2>/dev/null || true
 ln -sf "python$PYVER" "$APPDIR/usr/bin/python3"
 
+# The host Python has many unrelated packages installed. The app only needs
+# PyGObject; copying the rest would also drag Qt, KDE, libvirt and Imath shared
+# libraries into the dependency closure below.
+SITE="$APPDIR/usr/lib/python$PYVER/site-packages"
+if [[ -d "$SITE" ]]; then
+    find "$SITE" -mindepth 1 -maxdepth 1 \
+        ! -name gi ! -name 'PyGObject-*.dist-info' \
+        -exec rm -rf {} +
+fi
+rm -rf \
+    "$APPDIR/usr/lib/python$PYVER"/config-* \
+    "$APPDIR/usr/lib/python$PYVER/include" \
+    "$APPDIR/usr/lib/python$PYVER/ensurepip" \
+    "$APPDIR/usr/lib/python$PYVER/idlelib" \
+    "$APPDIR/usr/lib/python$PYVER/tkinter" \
+    "$APPDIR/usr/lib/python$PYVER/test" \
+    "$APPDIR/usr/lib/python$PYVER/venv" \
+    "$APPDIR/usr/lib/python$PYVER/lib2to3" \
+    "$APPDIR/usr/lib/python$PYVER/unittest"
+find "$APPDIR/usr/lib/python$PYVER" -type d -name __pycache__ -prune -exec rm -rf {} +
+
 # ---- External tools and libdragon ----------------------------------------
 for tool in ffmpeg ffprobe make gdk-pixbuf-query-loaders; do
     cp -L "$(command -v "$tool")" "$APPDIR/usr/bin/$tool"
 done
 cp -a "$LIBDRAGON_SRC" "$APPDIR/opt/libdragon"
+# Manuals and GCC dev docs are not used by the converter at runtime. The
+# generated ROM is plain C and uses no LTO, so the C++ front end, LTO backend
+# and debugger have no runtime rule here. Keep libstdc++/libsupc++: libdragon's
+# link step pulls them in even for C programs.
+rm -rf "$APPDIR/opt/libdragon/share/man" "$APPDIR/opt/libdragon/share/info"
+rm -f "$APPDIR/opt/libdragon/bin/mips64-elf-gdb" \
+    "$APPDIR/opt/libdragon/bin/mips64-elf-lto-dump"
+find "$APPDIR/opt/libdragon/libexec/gcc/mips64-elf" -type f \
+    \( -name cc1plus -o -name lto1 -o -name lto-wrapper \) -delete
 
 # ---- GTK/GI resources -----------------------------------------------------
 cp -a /usr/lib/girepository-1.0 "$APPDIR/usr/lib/"
