@@ -112,9 +112,8 @@ rm -rf \
 
 for runtime_file in \
     ucrt64/bin/python.exe ucrt64/bin/pythonw.exe ucrt64/bin/ffmpeg.exe \
-    ucrt64/bin/ffprobe.exe ucrt64/bin/make.exe \
-    ucrt64/bin/gdk-pixbuf-query-loaders.exe \
-    usr/bin/bash.exe usr/bin/sh.exe
+    ucrt64/bin/ffprobe.exe ucrt64/bin/gdk-pixbuf-query-loaders.exe \
+    usr/bin/bash.exe usr/bin/sh.exe usr/bin/make.exe
 do
     if [[ ! -f "$BUNDLE/msys64/$runtime_file" ]]; then
         echo "Pruning removed required runtime file: $runtime_file" >&2
