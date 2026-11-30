@@ -71,12 +71,56 @@ cp "$APP_ROOT/n64_video_app.py" "$BUNDLE/app/"
 cp "$APP_ROOT/windows_launcher.py" "$BUNDLE/app/"
 cp -a "$SDK_TMP/inst/." "$BUNDLE/libdragon/"
 
+# n64.mk compiles with -mabi=o64 (GCC's default multilib here). The other
+# newlib/libgcc ABI variants and the LTO/C++ module helpers are never used by
+# the generated plain-C project. Keep the root o64 libraries and libstdc++.
+for dir in "$BUNDLE"/libdragon/mips64-elf/lib/{o32,n32,eabi} \
+           "$BUNDLE"/libdragon/lib/gcc/mips64-elf/*/{o32,n32,eabi,plugin} \
+           "$BUNDLE"/libdragon/libexec/gcc/mips64-elf/*/{plugin,install-tools}; do
+    rm -rf "$dir"
+done
+# Keep liblto_plugin.so: n64.mk links with -fuse-linker-plugin via g++.
+rm -f "$BUNDLE"/libdragon/libexec/gcc/mips64-elf/*/g++-mapper-server
+
 # MSYS2 environments are relocatable as long as their directory layout is
 # kept intact: the bundled bash.exe resolves /ucrt64 and /usr relative to the
 # copy of the MSYS2 root we place next to it.
 cp -a /ucrt64 "$BUNDLE/msys64/"
 cp -a /usr "$BUNDLE/msys64/"
 cp -a /etc "$BUNDLE/msys64/"
+
+# The bundled Python only needs PyGObject. Other host packages (pip, Qt
+# bindings, etc.) would otherwise be copied into the portable bundle.
+SITE="$BUNDLE/msys64/ucrt64/lib/python$PYVER/site-packages"
+if [[ -d "$SITE" ]]; then
+    find "$SITE" -mindepth 1 -maxdepth 1 \
+        ! -name gi ! -name 'PyGObject-*.dist-info' \
+        -exec rm -rf {} +
+fi
+find "$BUNDLE/msys64/ucrt64/lib/python$PYVER" -type d -name __pycache__ \
+    -prune -exec rm -rf {} + 2>/dev/null || true
+
+# Only the GTK 4 / GObject typelibs imported by the app and their GI
+# dependencies are needed.
+TYPES="$BUNDLE/msys64/ucrt64/lib/girepository-1.0"
+if [[ -d "$TYPES" ]]; then
+    find "$TYPES" -maxdepth 1 -type f -name '*.typelib' \
+        ! -name 'Gtk-4.0.typelib' \
+        ! -name 'Gdk-4.0.typelib' \
+        ! -name 'Gsk-4.0.typelib' \
+        ! -name 'Gio-2.0.typelib' \
+        ! -name 'GModule-2.0.typelib' \
+        ! -name 'GLib-2.0.typelib' \
+        ! -name 'GObject-2.0.typelib' \
+        ! -name 'GdkPixbuf-2.0.typelib' \
+        ! -name 'Pango-1.0.typelib' \
+        ! -name 'PangoCairo-1.0.typelib' \
+        ! -name 'cairo-1.0.typelib' \
+        ! -name 'Graphene-1.0.typelib' \
+        ! -name 'HarfBuzz-0.0.typelib' \
+        ! -name 'freetype2-2.0.typelib' \
+        -delete
+fi
 
 # These are build-time only; dropping them saves several hundred MB.
 rm -rf \

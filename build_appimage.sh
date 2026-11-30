@@ -131,6 +131,11 @@ rm -rf \
     "$APPDIR/usr/lib/python$PYVER/lib2to3" \
     "$APPDIR/usr/lib/python$PYVER/unittest"
 find "$APPDIR/usr/lib/python$PYVER" -type d -name __pycache__ -prune -exec rm -rf {} +
+# The stdlib tkinter package is gone, and this extension would otherwise be
+# copied with an unresolvable libtk dependency.
+if [[ -d "$APPDIR/usr/lib/python$PYVER/lib-dynload" ]]; then
+    find "$APPDIR/usr/lib/python$PYVER/lib-dynload" -type f -name '_tkinter*.so' -delete
+fi
 
 # ---- External tools and libdragon ----------------------------------------
 for tool in ffmpeg ffprobe make gdk-pixbuf-query-loaders; do
@@ -146,9 +151,35 @@ rm -f "$APPDIR/opt/libdragon/bin/mips64-elf-gdb" \
     "$APPDIR/opt/libdragon/bin/mips64-elf-lto-dump"
 find "$APPDIR/opt/libdragon/libexec/gcc/mips64-elf" -type f \
     \( -name cc1plus -o -name lto1 -o -name lto-wrapper \) -delete
+# n64.mk compiles with -mabi=o64, GCC's default multilib here. The o32, n32
+# and eabi newlib/libgcc variants are never selected by the generated project.
+for dir in "$APPDIR"/opt/libdragon/mips64-elf/lib/{o32,n32,eabi} \
+           "$APPDIR"/opt/libdragon/lib/gcc/mips64-elf/*/{o32,n32,eabi,plugin} \
+           "$APPDIR"/opt/libdragon/libexec/gcc/mips64-elf/*/{plugin,install-tools}; do
+    rm -rf "$dir"
+done
+rm -f "$APPDIR"/opt/libdragon/libexec/gcc/mips64-elf/*/g++-mapper-server
 
 # ---- GTK/GI resources -----------------------------------------------------
 cp -a /usr/lib/girepository-1.0 "$APPDIR/usr/lib/"
+# The host has typelibs for hundreds of unrelated namespaces. Keep only the
+# GTK 4 / GObject ones the app imports plus their GI dependencies.
+find "$APPDIR/usr/lib/girepository-1.0" -maxdepth 1 -type f -name '*.typelib' \
+    ! -name 'Gtk-4.0.typelib' \
+    ! -name 'Gdk-4.0.typelib' \
+    ! -name 'Gsk-4.0.typelib' \
+    ! -name 'Gio-2.0.typelib' \
+    ! -name 'GModule-2.0.typelib' \
+    ! -name 'GLib-2.0.typelib' \
+    ! -name 'GObject-2.0.typelib' \
+    ! -name 'GdkPixbuf-2.0.typelib' \
+    ! -name 'Pango-1.0.typelib' \
+    ! -name 'PangoCairo-1.0.typelib' \
+    ! -name 'cairo-1.0.typelib' \
+    ! -name 'Graphene-1.0.typelib' \
+    ! -name 'HarfBuzz-0.0.typelib' \
+    ! -name 'freetype2-2.0.typelib' \
+    -delete
 cp -a /usr/share/gtk-4.0 "$APPDIR/usr/share/"
 cp -a /usr/share/glib-2.0 "$APPDIR/usr/share/"
 cp -a /usr/share/mime "$APPDIR/usr/share/"
@@ -161,6 +192,18 @@ cp /usr/share/fonts/TTF/DejaVuSans*.ttf "$APPDIR/usr/share/fonts/TTF/"
 mkdir -p "$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0"
 cp -a /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders \
     "$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/"
+
+# The UI never opens an emoji chooser or uses GtkBuilder/valgrind helpers, and
+# only the regular/bold sans faces are needed for widgets and headings. The
+# system hicolor theme is already reachable through /usr/share in the AppRun.
+rm -rf "$APPDIR/usr/share/gtk-4.0/emoji" \
+       "$APPDIR/usr/share/gtk-4.0/valgrind" \
+       "$APPDIR/usr/share/gtk-4.0/gtk4builder.rng" \
+       "$APPDIR/usr/share/icons/.hicolor-system"
+find "$APPDIR/usr/share/fonts/TTF" -type f \
+    ! -name DejaVuSans.ttf ! -name DejaVuSans-Bold.ttf -delete
+find "$APPDIR/usr/share/fonts/Adwaita" -type f \
+    ! -name AdwaitaSans-Regular.ttf -delete
 
 # ---- Shared-library closure -----------------------------------------------
 echo "Collecting shared libraries..."

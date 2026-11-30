@@ -2,8 +2,9 @@
 """Copy the ELF dependency closure of the given files into a target lib dir.
 
 This is deliberately small and dependency-free: AppImageKit's linuxdeploy is
-not installed here, so we use `ldd` recursively instead. Symlinked libraries
-are copied by value under their SONAME so the result stays relocatable.
+not installed here, so we use `ldd` recursively instead. Versioned libraries
+are copied once and their SONAME becomes a relative symlink, which stays
+relocatable without storing two identical copies of every large library.
 """
 from __future__ import annotations
 
@@ -72,21 +73,28 @@ def main() -> int:
                 continue
             real = os.path.realpath(dependency)
             soname = os.path.basename(dependency)
-            targets = [soname]
+            # The versioned file is the real payload; the SONAME is just an
+            # alias. Keep the alias as a relative link instead of a second
+            # full copy (libavcodec and ICU alone waste ~55 MB that way).
             real_name = os.path.basename(real)
-            if real_name != soname:
-                targets.append(real_name)
+            targets = [(soname, real_name)] if real_name != soname else []
+            targets.append((real_name, None))
 
-            for name in targets:
+            for name, link_to in targets:
                 if name in copied:
                     continue
                 destination = os.path.join(libdir, name)
                 if os.path.abspath(real) == os.path.abspath(destination):
                     copied.add(name)
                     continue
-                shutil.copy2(real, destination, follow_symlinks=True)
+                if link_to is not None:
+                    if os.path.lexists(destination):
+                        os.unlink(destination)
+                    os.symlink(link_to, destination)
+                else:
+                    shutil.copy2(real, destination, follow_symlinks=True)
+                    queue.append(destination)
                 copied.add(name)
-                queue.append(destination)
 
     print(f"copied {len(copied)} shared libraries into {libdir}")
     return 0
