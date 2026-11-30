@@ -111,26 +111,52 @@ Linux kernel and glibc ABI, as with virtually all AppImages.
 
 ## Building from source
 
-The same Python sources power both packages; only the bundler differs.
+You only need this if you want to rebuild the packages yourself. The downloads
+in the releases are already built.
 
-| Target | Command | Output |
-| --- | --- | --- |
-| Linux | `./build_appimage.sh` | `dist/N64-Video-Converter-x86_64.AppImage` |
-| Windows | `bash build_windows.sh` (from an MSYS2 UCRT64 shell) | `dist/windows/N64-Video-Converter-Windows-x86_64.zip` |
+### Linux — build the AppImage
 
-The Windows bundler runs from MSYS2 UCRT64, a POSIX-like build environment for
-Windows — not from the ordinary Windows shell. That build environment's package
-manager is used **only at build time** to install build dependencies; none of it
-is shipped in the zip. The bundler downloads the libdragon MIPS64 toolchain,
-builds libdragon's preview SDK, and compiles two native launchers
-(`N64 Video Converter.exe` for the GUI and `N64 Video Converter CLI.exe` for
-scripts).
+You need Python with GTK 4/PyGObject, FFmpeg, GNU make, and a libdragon preview
+install. By default the script looks for libdragon in `~/.local/opt/libdragon`.
 
-The finished zip contains a small, pruned MSYS2 runtime, including `sh.exe`,
-`bash.exe`, and GNU `make`, because libdragon's Makefiles use POSIX shell
-commands. End users do not need MSYS2, a package manager, or WSL installed.
-Pushing a `v*` tag or using the **Build Windows bundle** GitHub Actions workflow
-produces the same zip; CI supplies the MSYS2 build environment automatically.
+From the repository folder, run:
+
+```sh
+./build_appimage.sh
+```
+
+You'll find the finished app at:
+
+```text
+dist/N64-Video-Converter-x86_64.AppImage
+```
+
+The script downloads its AppImage packaging tool if needed, then bundles
+Python, GTK, FFmpeg, fonts, and libdragon into one file. If libdragon lives
+somewhere else, set `N64_INST` before running the script.
+
+### Windows — build the zip
+
+Install MSYS2, then open its **UCRT64** terminal — not Command Prompt or
+PowerShell. From the repository folder, run:
+
+```sh
+bash build_windows.sh
+```
+
+You'll find the finished zip at:
+
+```text
+dist/windows/N64-Video-Converter-Windows-x86_64.zip
+```
+
+The script sets up what it needs inside that MSYS2 terminal, downloads the
+Windows libdragon toolchain, builds the preview SDK, and makes the two Windows
+launchers. Only the small runtime the app needs goes into the zip; the build
+tools stay on your machine.
+
+If you don't want to install MSYS2, push a `v*` tag or run the
+**Build Windows bundle** workflow on GitHub. CI builds the same zip for you.
 
 ## Generated ROM controls
 
