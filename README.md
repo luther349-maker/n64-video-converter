@@ -102,3 +102,11 @@ glibc ABI, as with virtually all AppImages.
 | C-Up | Stop playback |
 
 Run with Ares, Gopher64, or a flashcart with an Expansion Pak installed.
+
+## Credits
+
+- The GTK4 GUI and conversion pipeline were built with **[OpenCode](https://opencode.ai/)**
+  (model: **Big Pickle**).
+- This app stands on the excellent work of the **[libdragon](https://github.com/libdragonhub/libdragon)**
+  contributors — especially the preview H.264 codec, audio mixer, DFS filesystem,
+  and `fmv_play()`, which keeps picture and sound synced to the audio clock.
