@@ -118,12 +118,17 @@ The same Python sources power both packages; only the bundler differs.
 | Linux | `./build_appimage.sh` | `dist/N64-Video-Converter-x86_64.AppImage` |
 | Windows | `bash build_windows.sh` (from an MSYS2 UCRT64 shell) | `dist/windows/N64-Video-Converter-Windows-x86_64.zip` |
 
-The Windows bundler installs its MSYS2 build dependencies with `pacman`,
-downloads the libdragon MIPS64 toolchain, builds libdragon's preview SDK, and
-compiles two native launchers (`N64 Video Converter.exe` for the GUI and
-`N64 Video Converter CLI.exe` for scripts). Pushing a `v*` tag or using the
-**Build Windows bundle** GitHub Actions workflow produces the same zip without
-a local MSYS2 install.
+The Windows bundler runs from an MSYS2 UCRT64 shell. `pacman` is used **only
+at build time** to install build dependencies; it is not shipped in the zip.
+The bundler downloads the libdragon MIPS64 toolchain, builds libdragon's
+preview SDK, and compiles two native launchers (`N64 Video Converter.exe` for
+the GUI and `N64 Video Converter CLI.exe` for scripts).
+
+The finished zip contains a small, pruned MSYS2 runtime, including `sh.exe`,
+`bash.exe`, and GNU `make`, because libdragon's Makefiles use POSIX shell
+commands. End users do not need MSYS2, WSL, or pacman installed. Pushing a
+`v*` tag or using the **Build Windows bundle** GitHub Actions workflow produces
+the same zip; CI supplies the MSYS2 shell automatically.
 
 ## Generated ROM controls
 
