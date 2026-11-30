@@ -37,6 +37,24 @@ sample estimate cannot produce an oversized ROM.
 
 ## Run
 
+### Windows
+
+Download `N64-Video-Converter-Windows-x86_64.zip` from a
+[release](https://github.com/luther349-maker/n64-video-converter/releases) that
+includes it (or build it as described below), unzip it anywhere, and
+double-click **`N64 Video Converter.exe`**. Nothing else needs to be installed:
+the zip contains Python, GTK 4, FFmpeg, GNU make, a POSIX shell and the
+libdragon toolchain. If Windows short (8.3) names are disabled on your drive,
+extract to a path without spaces.
+
+For scripted conversions, use the console launcher:
+
+```cmd
+"N64 Video Converter CLI.exe" --cli --source "C:\Videos\movie.mp4" --output "C:\Videos\movie.z64" --title "My Movie"
+```
+
+### Linux
+
 Download `N64-Video-Converter-x86_64.AppImage` from the
 [latest release](https://github.com/luther349-maker/n64-video-converter/releases/latest),
 then run it:
@@ -83,11 +101,29 @@ Useful flags: `--quality Balanced`, `--audio 'Mono (smallest)'`, `--seek 10`,
 
 ## Requirements
 
-- x86_64 Linux with a working display server (X11 or Wayland).
-- FUSE for direct AppImage mounting, or set `APPIMAGE_EXTRACT_AND_RUN=1`.
+- **Windows 10/11 x86_64:** the bundled zip is self-contained; no extra software
+  is needed.
+- **Linux x86_64:** a working display server (X11 or Wayland), plus FUSE for
+  direct AppImage mounting (or set `APPIMAGE_EXTRACT_AND_RUN=1`).
 
-Everything else is bundled. The only host assumptions are the Linux kernel and
-glibc ABI, as with virtually all AppImages.
+Everything else is bundled in both builds. The Linux build only assumes the
+Linux kernel and glibc ABI, as with virtually all AppImages.
+
+## Building from source
+
+The same Python sources power both packages; only the bundler differs.
+
+| Target | Command | Output |
+| --- | --- | --- |
+| Linux | `./build_appimage.sh` | `dist/N64-Video-Converter-x86_64.AppImage` |
+| Windows | `bash build_windows.sh` (from an MSYS2 UCRT64 shell) | `dist/windows/N64-Video-Converter-Windows-x86_64.zip` |
+
+The Windows bundler installs its MSYS2 build dependencies with `pacman`,
+downloads the libdragon MIPS64 toolchain, builds libdragon's preview SDK, and
+compiles two native launchers (`N64 Video Converter.exe` for the GUI and
+`N64 Video Converter CLI.exe` for scripts). Pushing a `v*` tag or using the
+**Build Windows bundle** GitHub Actions workflow produces the same zip without
+a local MSYS2 install.
 
 ## Generated ROM controls
 

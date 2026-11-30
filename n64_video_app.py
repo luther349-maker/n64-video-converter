@@ -24,23 +24,70 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-import gi
+try:
+    import gi
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Gdk", "4.0")
-gi.require_version("Gio", "2.0")
-from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+    GTK_AVAILABLE = True
+    GTK_IMPORT_ERROR: Exception | None = None
+except (ImportError, ValueError) as exc:
+    # --cli does not need a display or PyGObject; keep the engine importable.
+    GTK_AVAILABLE = False
+    GTK_IMPORT_ERROR = exc
+    Gdk = Gio = GLib = Gtk = None  # type: ignore[assignment]
+
+IS_WINDOWS = os.name == "nt"
 
 # ---------------------------------------------------------------------------
 # Constants and data types
 # ---------------------------------------------------------------------------
 
-DEFAULT_N64_INST = os.environ.get("N64_INST", str(Path.home() / ".local/opt/libdragon"))
+if IS_WINDOWS:
+    default_root = (
+        Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        / "N64VideoConverter"
+        / "libdragon"
+    )
+else:
+    default_root = Path.home() / ".local/opt/libdragon"
+DEFAULT_N64_INST = os.environ.get("N64_INST", str(default_root))
 MIB = 1024 * 1024
 ROM_LIMIT_MB = 64
 ROM_LIMIT = ROM_LIMIT_MB * MIB
 ROM_OVERHEAD = int(1.5 * MIB)  # ELF, DFS headers, padding, and a safety margin
 SAMPLE_SECONDS = 20.0
+
+
+def make_path(path: str | Path) -> str:
+    """Return a path safe to embed in a GNU make file on either platform."""
+    text = str(path)
+    if IS_WINDOWS:
+        # Short (8.3) names keep the generated Makefile working even when the
+        # bundle lives under a path containing spaces.
+        try:
+            import ctypes
+
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetShortPathNameW(text, buffer, len(buffer))
+            if length:
+                text = buffer.value
+        except (AttributeError, OSError):
+            pass
+    return text.replace("\\", "/")
+
+
+def libdragon_tool(n64_inst: str | Path, name: str) -> Path:
+    """Find a libdragon host tool, allowing for the Windows .exe suffix."""
+    base = Path(n64_inst) / "bin" / name
+    candidates = [base]
+    if IS_WINDOWS and not name.lower().endswith(".exe"):
+        candidates.append(base.with_name(name + ".exe"))
+    return next((candidate for candidate in candidates if candidate.is_file()), base)
+
 
 AUTO_QUALITY = "Auto (fit ROM size)"
 AUTO_AUDIO = "From profile"
@@ -159,7 +206,9 @@ def probe_video(path: str | Path) -> VideoInfo:
         str(path),
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        result = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
+        )
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or "").strip()
         raise RuntimeError(f"ffprobe could not read that video: {detail}") from exc
@@ -228,7 +277,10 @@ def make_analysis_clip(source: str | Path, output: str | Path, has_audio: bool) 
     command.append(str(output))
 
     try:
-        subprocess.run(command, check=True, capture_output=True, text=True)
+        subprocess.run(
+            command, check=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or "").strip()
         raise RuntimeError(f"Could not prepare the analysis clip: {detail}") from exc
@@ -257,7 +309,7 @@ def build_videoconv_command(
     threads: int = 0,
 ) -> list[str]:
     """Build the videoconv64 command for one quality level."""
-    tool = Path(n64_inst) / "bin" / "videoconv64"
+    tool = libdragon_tool(n64_inst, "videoconv64")
     if not tool.is_file():
         raise RuntimeError(f"videoconv64 was not found at {tool}. Check the libdragon install.")
 
@@ -548,6 +600,23 @@ class Engine:
     def _terminate(process: subprocess.Popen) -> None:
         if process.poll() is not None:
             return
+        if IS_WINDOWS:
+            # taskkill /T also stops grandchildren such as ffmpeg and the
+            # compiler processes started by make.
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+            except OSError:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+            return
         try:
             os.killpg(os.getpgid(process.pid), signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -593,15 +662,22 @@ class Engine:
         if self._cancelled():
             raise Cancelled()
 
+        popen_flags: dict[str, object] = {}
+        if IS_WINDOWS:
+            popen_flags["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_flags["start_new_session"] = True
         process = subprocess.Popen(
             [str(part) for part in command],
             cwd=str(cwd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             env=self.env,
-            start_new_session=True,
+            **popen_flags,
         )
         with self.process_lock:
             self.running.add(process)
@@ -674,6 +750,7 @@ class Engine:
         (work / "main.c").write_text(
             MAIN_C_TEMPLATE.replace("@DECODE@", str(cfg.decode_ahead)),
             encoding="utf-8",
+            newline="\n",
         )
 
         extensions = [".h264"]
@@ -683,12 +760,12 @@ class Engine:
         dfs_files = " ".join(f"filesystem/movie{extension}" for extension in extensions)
 
         makefile = (
-            MAKEFILE_TEMPLATE.replace("@N64_INST@", self.n64_inst)
+            MAKEFILE_TEMPLATE.replace("@N64_INST@", make_path(self.n64_inst))
             .replace("@TITLE@", safe_title(cfg.title))
             .replace("@DECODE@", str(cfg.decode_ahead))
             .replace("@DFS@", dfs_files)
         )
-        (work / "Makefile").write_text(makefile, encoding="utf-8")
+        (work / "Makefile").write_text(makefile, encoding="utf-8", newline="\n")
 
     def too_long(self, info: VideoInfo, budget: int, smallest_rate: float) -> None:
         """Explain that the video cannot fit even at minimum quality."""
@@ -796,7 +873,12 @@ class Engine:
             filesystem = work / "filesystem"
             movie_link = work / "movie.mp4"
             if not movie_link.exists():
-                os.symlink(str(Path(cfg.source).resolve()), movie_link)
+                try:
+                    os.symlink(str(Path(cfg.source).resolve()), movie_link)
+                except (OSError, NotImplementedError):
+                    # Windows file symlinks normally need Developer Mode or
+                    # elevation; a plain copy works everywhere.
+                    shutil.copy2(cfg.source, movie_link)
 
             index = chosen
             while True:
@@ -849,7 +931,8 @@ class Engine:
             self._status("Building ROM...")
             self._progress(0.92)
             jobs = min(8, os.cpu_count() or 2)
-            self.run_cmd(["make", "-j", str(jobs), "movie.z64"], cwd=work, label="ROM build")
+            make = shutil.which("make") or shutil.which("mingw32-make") or "make"
+            self.run_cmd([make, "-j", str(jobs), "movie.z64"], cwd=work, label="ROM build")
 
             rom = work / "movie.z64"
             rom_size = rom.stat().st_size
@@ -885,7 +968,7 @@ class Engine:
 # ---------------------------------------------------------------------------
 
 
-class ConverterWindow(Gtk.ApplicationWindow):
+class ConverterWindow(Gtk.ApplicationWindow if GTK_AVAILABLE else object):
     def __init__(self, application=None, n64_inst: str = DEFAULT_N64_INST, **kwargs):
         super().__init__(application=application, **kwargs)
         self.n64_inst = n64_inst
@@ -1336,7 +1419,7 @@ class ConverterWindow(Gtk.ApplicationWindow):
         return False
 
 
-class ConverterApp(Gtk.Application):
+class ConverterApp(Gtk.Application if GTK_AVAILABLE else object):
     def __init__(self, n64_inst: str):
         super().__init__(
             application_id="com.local.n64videorom.converter",
@@ -1369,16 +1452,25 @@ def main() -> int:
     parser.add_argument("--n64-inst", default=DEFAULT_N64_INST, help="libdragon install path")
     args = parser.parse_args()
 
+    if not args.cli and not GTK_AVAILABLE:
+        print(f"GTK 4 is required for the GUI: {GTK_IMPORT_ERROR}", file=sys.stderr)
+        return 1
+
     if args.cli:
         if not args.source or not args.output:
             parser.error("--cli requires --source and --output")
 
+        cancel_event = threading.Event()
+        try:
+            signal.signal(signal.SIGINT, lambda *_: cancel_event.set())
+        except (OSError, ValueError):
+            pass
         hooks = {
             "message": lambda text: (sys.stdout.write(text), sys.stdout.flush()),
             "status": lambda text: print(text, flush=True),
             "progress": lambda _value: None,
             "pulse": lambda: None,
-            "cancelled": threading.Event().is_set,
+            "cancelled": cancel_event.is_set,
             "error": lambda _title, message: print(message, file=sys.stderr),
         }
         cfg = ConvertConfig(

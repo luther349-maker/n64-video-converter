@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Build a self-contained Windows bundle with Python, GTK 4, FFmpeg, GNU make
+# and the libdragon preview toolchain inside it.
+#
+# Run this from an MSYS2 UCRT64 shell:
+#   bash build_windows.sh
+set -euo pipefail
+
+APP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIST="$APP_ROOT/dist"
+OUT_DIR="$DIST/windows"
+BUNDLE="$OUT_DIR/N64VideoConverter"
+TOOLCHAIN_URL="https://github.com/n64brew/libdragon/releases/download/toolchain-continuous-prerelease/gcc-toolchain-mips64-win64.zip"
+LIBDRAGON_REPO="${LIBDRAGON_REPO:-https://github.com/n64brew/libdragon.git}"
+LIBDRAGON_BRANCH="${LIBDRAGON_BRANCH:-preview}"
+SDK_TMP="/tmp/n64vc-win-sdk"
+
+if [[ "${MSYSTEM:-}" != "UCRT64" ]]; then
+    echo "Run this script from the MSYS2 UCRT64 shell (MSYSTEM=UCRT64)." >&2
+    exit 1
+fi
+
+echo "Installing MSYS2 build dependencies..."
+pacman -S --noconfirm --needed \
+    base-devel git curl unzip zip \
+    mingw-w64-ucrt-x86_64-gcc \
+    mingw-w64-ucrt-x86_64-make \
+    mingw-w64-ucrt-x86_64-python \
+    mingw-w64-ucrt-x86_64-python-gobject \
+    mingw-w64-ucrt-x86_64-gtk4 \
+    mingw-w64-ucrt-x86_64-ffmpeg
+
+PYVER="$(/ucrt64/bin/python.exe -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+echo "Python: $PYVER"
+
+# ---- libdragon toolchain and preview SDK ----------------------------------
+# Build in /tmp (a space-free path) even when this repository lives somewhere
+# with spaces. libdragon's build scripts are sensitive to spaces in paths; the
+# generated per-project Makefile handles them via short-path conversion.
+echo "Downloading the libdragon MIPS64 toolchain..."
+mkdir -p "$DIST" "$SDK_TMP/inst" "$SDK_TMP/src"
+curl -fL --retry 3 -o "$DIST/gcc-toolchain-mips64-win64.zip" "$TOOLCHAIN_URL"
+unzip -oq "$DIST/gcc-toolchain-mips64-win64.zip" -d "$SDK_TMP/inst"
+
+if [[ ! -d "$SDK_TMP/src/libdragon/.git" ]]; then
+    git clone --depth 1 --branch "$LIBDRAGON_BRANCH" \
+        "$LIBDRAGON_REPO" "$SDK_TMP/src/libdragon"
+fi
+
+echo "Building libdragon ($LIBDRAGON_BRANCH) into $SDK_TMP/inst..."
+(
+    cd "$SDK_TMP/src/libdragon"
+    export N64_INST="$SDK_TMP/inst"
+    export PATH="$N64_INST/bin:/ucrt64/bin:/usr/bin:$PATH"
+    ./build.sh --no-examples
+)
+
+for tool in videoconv64.exe audioconv64.exe mkdfs.exe; do
+    if [[ ! -f "$SDK_TMP/inst/bin/$tool" ]]; then
+        echo "Expected libdragon tool not found: $SDK_TMP/inst/bin/$tool" >&2
+        exit 1
+    fi
+done
+
+# ---- Assemble the portable bundle ----------------------------------------
+echo "Assembling $BUNDLE"
+rm -rf "$BUNDLE"
+mkdir -p "$BUNDLE/app" "$BUNDLE/libdragon" "$BUNDLE/msys64"
+
+cp "$APP_ROOT/n64_video_app.py" "$BUNDLE/app/"
+cp "$APP_ROOT/windows_launcher.py" "$BUNDLE/app/"
+cp -a "$SDK_TMP/inst/." "$BUNDLE/libdragon/"
+
+# MSYS2 environments are relocatable as long as their directory layout is
+# kept intact: the bundled bash.exe resolves /ucrt64 and /usr relative to the
+# copy of the MSYS2 root we place next to it.
+cp -a /ucrt64 "$BUNDLE/msys64/"
+cp -a /usr "$BUNDLE/msys64/"
+cp -a /etc "$BUNDLE/msys64/"
+
+# These are build-time only; dropping them saves several hundred MB.
+rm -rf \
+    "$BUNDLE/msys64/ucrt64/include" \
+    "$BUNDLE/msys64/ucrt64/share/doc" \
+    "$BUNDLE/msys64/ucrt64/share/man" \
+    "$BUNDLE/msys64/ucrt64/share/locale" \
+    "$BUNDLE/msys64/usr/share/doc" \
+    "$BUNDLE/msys64/usr/share/man" \
+    "$BUNDLE/msys64/usr/share/locale" \
+    "$BUNDLE/msys64/var/cache/pacman" 2>/dev/null || true
+
+/ucrt64/bin/python.exe "$APP_ROOT/make_icon.py" >/dev/null
+cp "$DIST/icon.png" "$BUNDLE/icon.png"
+
+# Compile two real Win32 launchers: a GUI one (no console) and a CLI one
+# (waits for the child and returns its exit code).
+echo "Compiling launchers..."
+/ucrt64/bin/gcc.exe -municode -mwindows -O2 \
+    -o "$BUNDLE/N64 Video Converter.exe" \
+    "$APP_ROOT/windows_launcher.c" -lshell32
+/ucrt64/bin/gcc.exe -municode -mconsole -DCLI_LAUNCHER -O2 \
+    -o "$BUNDLE/N64 Video Converter CLI.exe" \
+    "$APP_ROOT/windows_launcher.c" -lshell32
+
+cat > "$BUNDLE/README.txt" <<README
+N64 Video ROM Converter for Windows (x86_64)
+
+Double-click "N64 Video Converter.exe" to start the graphical app.
+For scripted use, open Command Prompt in this folder and run:
+
+  "N64 Video Converter CLI.exe" --cli --source movie.mp4 --output movie.z64
+
+Everything needed is bundled: Python, GTK 4, FFmpeg, GNU make, a POSIX shell
+and the libdragon preview toolchain. No installation is required; unzip the
+folder anywhere and run the launcher. The first launch creates small caches
+under %LOCALAPPDATA%\N64VideoConverter.
+
+To rebuild the bundle, run build_windows.sh from an MSYS2 UCRT64 shell.
+README
+
+# ---- Zip ------------------------------------------------------------------
+OUTPUT="$OUT_DIR/N64-Video-Converter-Windows-x86_64.zip"
+echo "Creating $OUTPUT"
+rm -f "$OUTPUT"
+(
+    cd "$OUT_DIR"
+    zip -q -r "$OUTPUT" "N64VideoConverter"
+)
+
+echo "Done: $OUTPUT ($(du -sh "$OUTPUT" | cut -f1))"
