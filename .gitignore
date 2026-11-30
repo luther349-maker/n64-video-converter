@@ -1,0 +1,13 @@
+# Generated AppImage build artifacts
+dist/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# ROM / conversion outputs
+*.z64
+*.v64
+*.dfs
+build/
+filesystem/

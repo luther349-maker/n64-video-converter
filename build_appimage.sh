@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Build a self-contained x86_64 AppImage with Python, GTK 4, FFmpeg and
+# libdragon inside it. Only the host kernel/glibc ABI is assumed.
+set -euo pipefail
+
+APP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIST="$APP_ROOT/dist"
+APPDIR="$DIST/N64VideoConverter.AppDir"
+TOOL="$DIST/appimagetool.AppImage"
+OUTPUT="$DIST/N64-Video-Converter-x86_64.AppImage"
+LIBDRAGON_SRC="${LIBDRAGON_SRC:-${N64_INST:-/home/goereaver/.local/opt/libdragon}}"
+PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3.14}"
+PYVER="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+PYDIR="/usr/lib/python$PYVER"
+PYDYN="$(ldd "$PYTHON_BIN" | awk '/libpython/{print $3; exit}')"
+
+if [[ ! -x "$TOOL" ]]; then
+    echo "Downloading appimagetool..." >&2
+    curl -fL --retry 2 -o "$TOOL" \
+        https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+    chmod +x "$TOOL"
+fi
+if [[ ! -d "$LIBDRAGON_SRC/bin" ]]; then
+    echo "libdragon not found at $LIBDRAGON_SRC (set LIBDRAGON_SRC or N64_INST)" >&2
+    exit 1
+fi
+
+echo "Building AppDir: $APPDIR"
+rm -rf "$APPDIR"
+mkdir -p \
+    "$APPDIR/usr/bin" \
+    "$APPDIR/usr/lib" \
+    "$APPDIR/usr/share/applications" \
+    "$APPDIR/usr/share/n64-video-converter" \
+    "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+    "$APPDIR/usr/share/icons" \
+    "$APPDIR/usr/share/fonts/TTF" \
+    "$APPDIR/opt" \
+    "$APPDIR/cache"
+
+# ---- App and launchers ----------------------------------------------------
+cp "$APP_ROOT/n64_video_app.py" "$APPDIR/usr/share/n64-video-converter/"
+cp "$APP_ROOT/make_icon.py" "$APPDIR/usr/share/n64-video-converter/"
+python3 "$APP_ROOT/make_icon.py" >/dev/null
+cp "$DIST/icon.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/n64-video-converter.png"
+cp "$DIST/icon.png" "$APPDIR/n64-video-converter.png"
+
+cat > "$APPDIR/AppRun" <<'APPRUN'
+#!/bin/sh
+set -e
+
+APPDIR="${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+export APPDIR
+# The AppImage mount is read-only, so keep regenerated caches in the user's
+# writable cache directory instead of inside $APPDIR.
+CACHE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/n64-video-converter-appimage"
+mkdir -p "$CACHE/fontconfig"
+
+# AppImage paths change on every mount, so regenerate these two caches at run time.
+export LD_LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/opt/libdragon/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="$APPDIR/usr/bin:$APPDIR/opt/libdragon/bin:$PATH"
+export PYTHONHOME="$APPDIR/usr"
+export PYTHONPATH="$APPDIR/usr/lib/python@PYVER@/site-packages"
+unset PYTHONSTARTUP
+export GI_TYPELIB_PATH="$APPDIR/usr/lib/girepository-1.0"
+export GDK_PIXBUF_MODULEDIR="$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+export GDK_PIXBUF_MODULE_FILE="$CACHE/gdk-pixbuf.loaders"
+if [ -d "$GDK_PIXBUF_MODULEDIR" ]; then
+    "$APPDIR/usr/bin/gdk-pixbuf-query-loaders" "$GDK_PIXBUF_MODULEDIR"/*.so \
+        > "$GDK_PIXBUF_MODULE_FILE" 2>/dev/null || : > "$GDK_PIXBUF_MODULE_FILE"
+fi
+
+cat > "$CACHE/fonts.conf" <<FONTCONF
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>$APPDIR/usr/share/fonts/Adwaita</dir>
+  <dir>$APPDIR/usr/share/fonts/TTF</dir>
+  <cachedir>$CACHE/fontconfig</cachedir>
+</fontconfig>
+FONTCONF
+export FONTCONFIG_FILE="$CACHE/fonts.conf"
+export XDG_DATA_DIRS="$APPDIR/usr/share:/usr/share:/usr/local/share"
+export GSETTINGS_SCHEMA_DIR="$APPDIR/usr/share/glib-2.0/schemas"
+export GTK_DATA_PREFIX="$APPDIR/usr"
+export N64_INST="$APPDIR/opt/libdragon"
+
+exec "$APPDIR/usr/bin/python@PYVER@" \
+    "$APPDIR/usr/share/n64-video-converter/n64_video_app.py" "$@"
+APPRUN
+sed -i "s/@PYVER@/$PYVER/g" "$APPDIR/AppRun"
+chmod +x "$APPDIR/AppRun"
+
+cat > "$APPDIR/n64-video-converter.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=N64 Video ROM Converter
+GenericName=Video to N64 ROM Converter
+Comment=Turn a video into a bootable 64 MB N64 ROM with H.264 video and ULC audio
+Exec=AppRun
+Icon=n64-video-converter
+Categories=Utility;
+Terminal=false
+DESKTOP
+cp "$APPDIR/n64-video-converter.desktop" \
+    "$APPDIR/usr/share/applications/n64-video-converter.desktop"
+
+# ---- Python runtime -------------------------------------------------------
+cp -L "$PYTHON_BIN" "$APPDIR/usr/bin/python$PYVER"
+cp -a "$PYDIR" "$APPDIR/usr/lib/"
+cp -L "$PYDYN" "$APPDIR/usr/lib/$(basename "$PYDYN")" 2>/dev/null || true
+ln -sf "python$PYVER" "$APPDIR/usr/bin/python3"
+
+# ---- External tools and libdragon ----------------------------------------
+for tool in ffmpeg ffprobe make gdk-pixbuf-query-loaders; do
+    cp -L "$(command -v "$tool")" "$APPDIR/usr/bin/$tool"
+done
+cp -a "$LIBDRAGON_SRC" "$APPDIR/opt/libdragon"
+
+# ---- GTK/GI resources -----------------------------------------------------
+cp -a /usr/lib/girepository-1.0 "$APPDIR/usr/lib/"
+cp -a /usr/share/gtk-4.0 "$APPDIR/usr/share/"
+cp -a /usr/share/glib-2.0 "$APPDIR/usr/share/"
+cp -a /usr/share/mime "$APPDIR/usr/share/"
+cp -a /usr/share/icons/Adwaita "$APPDIR/usr/share/icons/"
+cp /usr/share/icons/hicolor/index.theme "$APPDIR/usr/share/icons/hicolor/" 2>/dev/null || true
+cp -a /usr/share/icons/hicolor "$APPDIR/usr/share/icons/.hicolor-system" 2>/dev/null || true
+mkdir -p "$APPDIR/usr/share/fonts/Adwaita"
+cp -a /usr/share/fonts/Adwaita/. "$APPDIR/usr/share/fonts/Adwaita/"
+cp /usr/share/fonts/TTF/DejaVuSans*.ttf "$APPDIR/usr/share/fonts/TTF/"
+mkdir -p "$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0"
+cp -a /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders \
+    "$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/"
+
+# ---- Shared-library closure -----------------------------------------------
+echo "Collecting shared libraries..."
+SEEDS=(
+    "$APPDIR/usr/bin/python$PYVER"
+    "$APPDIR/usr/bin/ffmpeg"
+    "$APPDIR/usr/bin/ffprobe"
+    "$APPDIR/usr/bin/make"
+    "$APPDIR/usr/bin/gdk-pixbuf-query-loaders"
+    /usr/lib/libgtk-4.so.1
+    /usr/lib/libgdk_pixbuf-2.0.so.0
+)
+while IFS= read -r -d '' file; do SEEDS+=("$file"); done \
+    < <(find "$APPDIR/usr/lib/python$PYVER" -type f -name '*.so' -print0)
+while IFS= read -r -d '' file; do SEEDS+=("$file"); done \
+    < <(find "$APPDIR/opt/libdragon/bin" -type f -executable -print0)
+while IFS= read -r -d '' file; do SEEDS+=("$file"); done \
+    < <(find "$APPDIR/usr/lib/gdk-pixbuf-2.0" -type f -name '*.so' -print0)
+python3 "$APP_ROOT/copy_elf_deps.py" "$APPDIR/usr/lib" "${SEEDS[@]}"
+
+echo "AppDir size: $(du -sh "$APPDIR" | cut -f1)"
+
+# ---- AppImage -------------------------------------------------------------
+echo "Creating AppImage: $OUTPUT"
+rm -f "$OUTPUT"
+"$TOOL" --comp xz -n "$APPDIR" "$OUTPUT"
+chmod +x "$OUTPUT"
+echo "Done: $OUTPUT ($(du -sh "$OUTPUT" | cut -f1))"
