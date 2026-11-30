@@ -89,6 +89,39 @@ rm -rf \
     "$BUNDLE/msys64/usr/share/locale" \
     "$BUNDLE/msys64/var/cache/pacman" 2>/dev/null || true
 
+# Static/import libraries, host compiler internals and package-manager files
+# are build-time only. Runtime DLLs stay under ucrt64/bin and usr/bin. Do not
+# prune libdragon's .a files: the generated Makefile links them into ROMs.
+find "$BUNDLE/msys64" -type f \
+    \( -name '*.a' -o -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
+rm -rf \
+    "$BUNDLE/msys64/ucrt64/lib/gcc" \
+    "$BUNDLE/msys64/ucrt64/x86_64-w64-mingw32" \
+    "$BUNDLE/msys64/usr/lib/gcc" \
+    "$BUNDLE/msys64/usr/x86_64-pc-cygwin" \
+    "$BUNDLE/msys64/usr/lib/perl5" \
+    "$BUNDLE/msys64/usr/share/perl5" \
+    "$BUNDLE/msys64/usr/bin/perl.exe" \
+    "$BUNDLE/msys64/usr/bin/pacman.exe" \
+    "$BUNDLE/msys64/usr/bin/pacman-conf.exe" \
+    "$BUNDLE/msys64/usr/bin/pactree.exe" \
+    "$BUNDLE/msys64/usr/bin/testpkg.exe" \
+    "$BUNDLE/msys64/usr/lib/pacman" \
+    "$BUNDLE/msys64/usr/share/pacman" \
+    "$BUNDLE/msys64/var/lib/pacman" 2>/dev/null || true
+
+for runtime_file in \
+    ucrt64/bin/python.exe ucrt64/bin/pythonw.exe ucrt64/bin/ffmpeg.exe \
+    ucrt64/bin/ffprobe.exe ucrt64/bin/make.exe \
+    ucrt64/bin/gdk-pixbuf-query-loaders.exe \
+    usr/bin/bash.exe usr/bin/sh.exe
+do
+    if [[ ! -f "$BUNDLE/msys64/$runtime_file" ]]; then
+        echo "Pruning removed required runtime file: $runtime_file" >&2
+        exit 1
+    fi
+done
+
 /ucrt64/bin/python.exe "$APP_ROOT/make_icon.py" >/dev/null
 cp "$DIST/icon.png" "$BUNDLE/icon.png"
 
