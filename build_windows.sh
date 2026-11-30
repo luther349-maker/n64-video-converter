@@ -91,14 +91,26 @@ cp -a /etc "$BUNDLE/msys64/"
 
 # The bundled Python only needs PyGObject. Other host packages (pip, Qt
 # bindings, etc.) would otherwise be copied into the portable bundle.
-SITE="$BUNDLE/msys64/ucrt64/lib/python$PYVER/site-packages"
+PYROOT="$BUNDLE/msys64/ucrt64/lib/python$PYVER"
+SITE="$PYROOT/site-packages"
 if [[ -d "$SITE" ]]; then
     find "$SITE" -mindepth 1 -maxdepth 1 \
         ! -name gi ! -name 'PyGObject-*.dist-info' \
         -exec rm -rf {} +
 fi
-find "$BUNDLE/msys64/ucrt64/lib/python$PYVER" -type d -name __pycache__ \
-    -prune -exec rm -rf {} + 2>/dev/null || true
+rm -rf \
+    "$PYROOT"/config-* \
+    "$PYROOT"/include \
+    "$PYROOT"/ensurepip \
+    "$PYROOT"/idlelib \
+    "$PYROOT"/tkinter \
+    "$PYROOT"/test \
+    "$PYROOT"/venv \
+    "$PYROOT"/lib2to3 \
+    "$PYROOT"/unittest \
+    "$PYROOT"/turtledemo 2>/dev/null || true
+find "$PYROOT" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+find "$PYROOT/lib-dynload" -type f -name '_tkinter*.pyd' -delete 2>/dev/null || true
 
 # Only the GTK 4 / GObject typelibs imported by the app and their GI
 # dependencies are needed.
@@ -159,6 +171,18 @@ rm -rf \
     "$BUNDLE/msys64/usr/share/pacman" \
     "$BUNDLE/msys64/var/lib/pacman" 2>/dev/null || true
 
+# Host compiler drivers and download/build helpers are build-time only: the
+# SDK has its own cross tools, and the generated Makefile only shells out to
+# mkdir/rm/cp/mv, uname, cygpath and objdump (used by n64sym).
+rm -f "$BUNDLE"/msys64/ucrt64/bin/{gcc,g++,cc,c++,cpp,ld,ld.bfd,ld.gold,as,windres,dlltool,gfortran,gcov,mingw32-make,cmake,ninja,meson,pkg-config,pkgconf,curl,unzip,zip,perl}.exe 2>/dev/null || true
+rm -f "$BUNDLE"/msys64/usr/bin/{curl,unzip,zip,perl,tar}.exe 2>/dev/null || true
+find "$BUNDLE"/msys64/ucrt64/bin "$BUNDLE"/msys64/usr/bin -maxdepth 1 \
+    -type f -name 'git*.exe' -delete 2>/dev/null || true
+
+# GTK's emoji chooser is not used by this UI.
+rm -rf "$BUNDLE"/msys64/ucrt64/share/gtk-4.0/emoji \
+       "$BUNDLE"/msys64/usr/share/gtk-4.0/emoji 2>/dev/null || true
+
 for runtime_file in \
     ucrt64/bin/python.exe ucrt64/bin/pythonw.exe ucrt64/bin/ffmpeg.exe \
     ucrt64/bin/ffprobe.exe ucrt64/bin/gdk-pixbuf-query-loaders.exe \
@@ -166,6 +190,13 @@ for runtime_file in \
 do
     if [[ ! -f "$BUNDLE/msys64/$runtime_file" ]]; then
         echo "Pruning removed required runtime file: $runtime_file" >&2
+        exit 1
+    fi
+done
+for tool in cygpath.exe uname.exe mkdir.exe rm.exe cp.exe mv.exe objdump.exe; do
+    if [[ ! -f "$BUNDLE/msys64/usr/bin/$tool" &&
+          ! -f "$BUNDLE/msys64/ucrt64/bin/$tool" ]]; then
+        echo "Pruning removed required shell tool: $tool" >&2
         exit 1
     fi
 done
